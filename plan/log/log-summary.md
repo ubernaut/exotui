@@ -3,6 +3,14 @@
 The narrative history. Read this to see where things stand; the branch logs under `detail/` have the decisions, dead
 ends, and repro details behind it. Newest first.
 
+## November 24 Fix mouse loss on low-bandwidth step-down (`1003l` → `1002h+1006h`)
+
+`bug/low-bandwidth-mouse-restore`: xterm-family terminals treat mouse tracking modes (`1000`/`1002`/`1003`) as mutually
+exclusive, so `createAnyMotionTracking.setEnabled(false)` emitting bare `\x1b[?1003l` mid-session disabled all mouse
+reporting whenever low-bandwidth mode engaged after launch. `setEnabled(false)` now re-asserts `\x1b[?1002h\x1b[?1006h`
+(configurable via `restoreSequence`) while `dispose()` still emits bare `\x1b[?1003l`, and `enqueue()` in Exomux now
+also wakes the 12 FPS render loop promptly for mouse interactions. See `log/detail/bug--low-bandwidth-mouse-restore.md`.
+
 ## November 23 Low-bandwidth mode (`Auto` / `On` / `Off`)
 
 `feature/low-bandwidth-mode`: added core wire-efficiency upgrades to `AnsiCanvasSink` (cross-range SGR persistence,

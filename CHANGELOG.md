@@ -6,6 +6,9 @@ quickly, but the affected entrypoint or module family should be named here.
 
 ## Unreleased
 
+- Fixed `createAnyMotionTracking.setEnabled(false)` disabling all host mouse reporting in xterm-family terminals when
+  low-bandwidth mode stepped down from `DECSET 1003` mid-session: mid-session disable now re-asserts button-drag + SGR
+  tracking (`\x1b[?1002h\x1b[?1006h`), while `dispose()` still sends bare `\x1b[?1003l`.
 - Added three-position **Low-bandwidth mode** (`Auto` / `On` / `Off`) across core `exotui` and `exomux`:
   - `AnsiCanvasSink` now persists color-only SGR state across dirty row ranges, emits partial fg/bg deltas instead of
     redundant full prefixes, and supports runtime `configure({ colorDepth: "truecolor" | "256", repeatCompression })`

@@ -1374,14 +1374,15 @@ export function mountExomuxDesktop(
     reportError: reportInputError,
   });
   let ingressRevision = 0;
-  const enqueue = (operation: () => void | Promise<unknown>): Promise<void> => {
-    ingressRevision += 1;
-    return disposed ? operationQueue.whenIdle() : operationQueue.enqueueBarrier(operation);
-  };
   const bumpInputRender = (): void => {
     if (lowBandwidthActive.peek()) {
       app.tui.renderLoop.requestSoon(lowBandwidth.inspect().inputLatencyFloorMs);
     }
+  };
+  const enqueue = (operation: () => void | Promise<unknown>): Promise<void> => {
+    ingressRevision += 1;
+    bumpInputRender();
+    return disposed ? operationQueue.whenIdle() : operationQueue.enqueueBarrier(operation);
   };
   const enqueueRaw = (
     data: string | Uint8Array,

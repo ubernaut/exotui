@@ -189,11 +189,14 @@ Deno.test("Exomux auto lowBandwidth reacts to startup RTT, live backpressure, an
 
     assertEquals(mounted.lowBandwidthActive.peek(), false);
 
-    // Degraded flush telemetry triggers auto low-bandwidth mode and steps down host DECSET 1003 -> 1003l.
+    // Degraded flush telemetry triggers auto low-bandwidth mode and steps down host DECSET 1003 -> 1002 + 1006.
     assertEquals(mounted.recordFlushTelemetry(flushSample({ degradedFlushes: 1, droppedBytes: 256 }), 1_000), true);
     assertEquals(mounted.lowBandwidthActive.peek(), true);
     assertEquals(mounted.lowBandwidthProfile().reason, "backpressure");
-    assert(hostWrites.some((w) => w.includes("\x1b[?1003l")), "low-bandwidth steps down host any-motion tracking");
+    assert(
+      hostWrites.some((w) => w.includes("\x1b[?1003l\x1b[?1002h\x1b[?1006h")),
+      "low-bandwidth steps down 1003 and immediately re-asserts 1002+1006 so clicks/drags keep working",
+    );
 
     // If the focused child itself requests DECSET 1003, host 1003 re-enables for that child.
     hostWrites.length = 0;
@@ -201,11 +204,14 @@ Deno.test("Exomux auto lowBandwidth reacts to startup RTT, live backpressure, an
     await mounted.whenIdle();
     assert(hostWrites.some((w) => w.includes("\x1b[?1003h")), "child-requested DECSET 1003 still passes through");
 
-    // When child disables 1003, host drops back to button-drag only.
+    // When child disables 1003, host drops back to button-drag + SGR (1002h + 1006h) rather than disabling mouse.
     hostWrites.length = 0;
     client.emitOutput({ sessionId: "lb-auto", sequence: 2, data: "\x1b[?1003l" });
     await mounted.whenIdle();
-    assert(hostWrites.some((w) => w.includes("\x1b[?1003l")), "disabling child 1003 restores low-bandwidth 1002 mode");
+    assert(
+      hostWrites.some((w) => w.includes("\x1b[?1003l\x1b[?1002h\x1b[?1006h")),
+      "disabling child 1003 restores button-drag + SGR mouse instead of turning mouse tracking off",
+    );
 
     // Clean recovery after hysteresis disengages backpressure automatically.
     assertEquals(mounted.recordFlushTelemetry(flushSample(), 2_000), false);

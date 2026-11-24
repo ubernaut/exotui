@@ -73,6 +73,15 @@ Deno.test("createAnyMotionTracking asserts, keeps alive, and restores mode 1003"
   assert(timers.size === 1);
   for (const callback of timers.values()) callback();
   assertEquals(written, ["\x1b[?1003h", "\x1b[?1003h"]);
+  // Mid-session step-down clears 1003 AND immediately re-asserts button-drag +
+  // SGR mouse (1002h + 1006h), since xterm-family terminals treat 1002/1003 as
+  // mutually exclusive and bare 1003l disables all mouse reporting.
+  tracking.setEnabled(false);
+  assertEquals(written.at(-1), "\x1b[?1003l\x1b[?1002h\x1b[?1006h");
+  assertEquals(timers.size, 0);
+  assertEquals(tracking.enabled, false);
+  // Re-enabling then disposing on exit sends bare 1003l without restoring 1002h.
+  tracking.setEnabled(true);
   tracking.dispose();
   assertEquals(written.at(-1), "\x1b[?1003l");
   assertEquals(timers.size, 0);

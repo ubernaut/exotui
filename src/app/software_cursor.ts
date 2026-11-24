@@ -86,6 +86,14 @@ export interface AnyMotionTrackingOptions {
   write?: (sequence: string) => void;
   /** How often mode 1003 is re-asserted while enabled. */
   keepaliveMs?: number;
+  /**
+   * Sequence appended after `CSI ? 1003 l` when stepping down mid-session via
+   * `setEnabled(false)`. Xterm-family terminals treat mouse modes `1000`,
+   * `1002`, and `1003` as mutually exclusive, so disabling `1003` alone turns
+   * all mouse reporting off; defaults to re-asserting button-drag + SGR
+   * tracking (`\x1b[?1002h\x1b[?1006h`). `dispose()` still emits bare `1003l`.
+   */
+  restoreSequence?: string;
   /** Timer injection for deterministic tests; defaults to setInterval/clearInterval. */
   schedule?: (callback: () => void, intervalMs: number) => unknown;
   cancel?: (handle: unknown) => void;
@@ -103,6 +111,7 @@ export interface AnyMotionTracking {
 
 const ANY_MOTION_ENABLE = "\x1b[?1003h";
 const ANY_MOTION_DISABLE = "\x1b[?1003l";
+const DEFAULT_RESTORE_MOUSE = "\x1b[?1002h\x1b[?1006h";
 const DEFAULT_KEEPALIVE_MS = 1_000;
 
 const anyMotionEncoder = new TextEncoder();
@@ -117,11 +126,13 @@ function defaultAnyMotionWrite(sequence: string): void {
 /**
  * Creates the mode-1003 lifecycle a software cursor needs: enable, keepalive
  * re-assertion (so a later ENABLE_MOUSE can never silently downgrade motion
- * back to click-only), and teardown that leaves the terminal as found.
+ * back to click-only), safe step-down back to button-drag tracking on
+ * `setEnabled(false)`, and clean teardown on `dispose()`.
  */
 export function createAnyMotionTracking(options: AnyMotionTrackingOptions = {}): AnyMotionTracking {
   const write = options.write ?? defaultAnyMotionWrite;
   const keepaliveMs = Math.max(50, Math.floor(options.keepaliveMs ?? DEFAULT_KEEPALIVE_MS));
+  const restoreSequence = options.restoreSequence ?? DEFAULT_RESTORE_MOUSE;
   const schedule = options.schedule ?? ((callback, intervalMs) => setInterval(callback, intervalMs));
   const cancel = options.cancel ?? ((handle) => clearInterval(handle as number));
   let keepalive: unknown;
@@ -138,7 +149,7 @@ export function createAnyMotionTracking(options: AnyMotionTrackingOptions = {}):
     setEnabled(next: boolean): void {
       if (next === enabled) return;
       enabled = next;
-      write(next ? ANY_MOTION_ENABLE : ANY_MOTION_DISABLE);
+      write(next ? ANY_MOTION_ENABLE : `${ANY_MOTION_DISABLE}${restoreSequence}`);
       stopKeepalive();
       // A plain mode set is invisible and idempotent, so re-asserting is safe.
       if (next) keepalive = schedule(() => write(ANY_MOTION_ENABLE), keepaliveMs);
