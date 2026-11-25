@@ -223,9 +223,11 @@ export class TerminalScreenController {
   #state: TerminalScreenState;
   #mainState?: TerminalScreenState;
   #scrollback: TerminalScreenCell[][] = [];
+  #scrollbackHead = 0;
   #scrollbackEvictedRows = 0;
   #scrollbackClearedCount = 0;
   #style: Omit<TerminalScreenCell, "char"> = {};
+  #styleEmpty = true;
   /** Main and alternate screens each keep their own DECSC/SCOSC slot. */
   #savedCursor: { main?: SavedCursorState; alternate?: SavedCursorState } = {};
   #title?: string;
@@ -377,7 +379,7 @@ export class TerminalScreenController {
   }
 
   get scrollbackRows(): number {
-    return this.#scrollback.length;
+    return this.#scrollback.length - this.#scrollbackHead;
   }
 
   /** Cumulative count of oldest scrollback rows evicted to honor `scrollbackLimit`. */
@@ -397,6 +399,7 @@ export class TerminalScreenController {
   /** Retunes retained history, trimming the oldest rows when the limit shrinks. */
   setScrollbackLimit(limit: number): void {
     this.#scrollbackLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : this.#scrollbackLimit));
+    this.#compactScrollback();
     if (this.#scrollback.length > this.#scrollbackLimit) {
       const removed = this.#scrollback.splice(0, this.#scrollback.length - this.#scrollbackLimit);
       for (const row of removed) this.#releaseGlyphRow(row);
@@ -441,9 +444,35 @@ export class TerminalScreenController {
       this.#discardingString = false;
       text = text.slice(end + 2);
     }
-    for (let index = 0; index < text.length;) {
-      const char = readTerminalGraphic(text, index);
-      if (char === "\x1b") {
+    const len = text.length;
+    for (let index = 0; index < len;) {
+      const code = text.charCodeAt(index);
+      if (code === 0x1b) {
+        // Fast path for plain CSI SGR (`ESC [ <digits/;/:/empty> m`), which
+        // makes up >95% of escape traffic in truecolor TUI streams.
+        if (index + 2 < len && text.charCodeAt(index + 1) === 0x5b) {
+          let cursor = index + 2;
+          let hasColon = false;
+          while (cursor < len) {
+            const c = text.charCodeAt(cursor);
+            if ((c >= 0x30 && c <= 0x39) || c === 0x3b) {
+              cursor += 1;
+              continue;
+            }
+            if (c === 0x3a) {
+              hasColon = true;
+              cursor += 1;
+              continue;
+            }
+            break;
+          }
+          if (cursor < len && text.charCodeAt(cursor) === 0x6d) {
+            if (hasColon) this.#applySgr(text.slice(index + 2, cursor));
+            else this.#applyPlainSgr(text, index + 2, cursor);
+            index = cursor + 1;
+            continue;
+          }
+        }
         const parsed = parseTerminalControlSequence(text, index);
         if (parsed) {
           this.#applyControl(parsed);
@@ -467,11 +496,79 @@ export class TerminalScreenController {
           }
           break;
         }
+        this.#writeChar("\x1b");
+        index += 1;
+        continue;
       }
-      if (!final && index + 1 === text.length && char >= "\ud800" && char <= "\udbff") {
-        this.#pendingHighSurrogate = char;
+      // Tight printable-ASCII run fast path when no special wrap/insert/charset
+      // or multi-scalar grapheme context requires per-character grapheme checks.
+      if (
+        code >= 0x20 && code <= 0x7e &&
+        !this.#charsetDecGraphics[this.#activeCharset] &&
+        !this.#leadingGlyph && !this.#insertMode && !this.#hasHorizontalMargins() &&
+        (!this.#graphemeCell || (this.#graphemeCell.char.length === 1 && this.#graphemeCell.char.charCodeAt(0) < 0x80))
+      ) {
+        const plainStyle = this.#styleEmpty && !this.#hyperlink;
+        const lastCol = this.#columns - 1;
+        let lastCell: TerminalScreenCell | undefined;
+        let slowChar = false;
+        while (index < len) {
+          const c = text.charCodeAt(index);
+          if (c < 0x20 || c > 0x7e) break;
+          if (this.#pendingWrap) {
+            if (this.#autoWrap) {
+              this.#markSoftWrap();
+              this.#state.cursor.column = 0;
+              this.#index();
+            }
+            this.#pendingWrap = false;
+          }
+          const row = this.#state.cells[this.#state.cursor.row]!;
+          const col = this.#state.cursor.column;
+          const existing = row[col];
+          if (
+            existing !== undefined && existing !== BLANK_CELL && (
+              existing.continuation ||
+              existing.char.length > 2 ||
+              (col < lastCol && row[col + 1]?.continuation)
+            )
+          ) {
+            slowChar = true;
+            break;
+          }
+          const cell: TerminalScreenCell = plainStyle
+            ? (c === 0x20 ? BLANK_CELL : { char: text[index]! })
+            : this.#styledCell(text[index]!);
+          row[col] = cell;
+          lastCell = cell;
+          if (col >= lastCol) {
+            this.#state.cursor.column = lastCol;
+            this.#pendingWrap = this.#autoWrap;
+          } else {
+            this.#state.cursor.column = col + 1;
+          }
+          index += 1;
+        }
+        if (lastCell !== undefined) {
+          this.#graphemeCell = lastCell;
+          this.#lastPrintableCell = lastCell;
+          this.#lastPrintableWidth = 1;
+        }
+        if (!slowChar) continue;
+        this.#writeChar(text[index]!);
+        index += 1;
+        continue;
+      }
+      if (code < 0x80) {
+        this.#writeChar(text[index]!);
+        index += 1;
+        continue;
+      }
+      if (!final && index + 1 === len && code >= 0xd800 && code <= 0xdbff) {
+        this.#pendingHighSurrogate = text[index]!;
         break;
       }
+      const char = readTerminalGraphic(text, index);
       this.#writeChar(char);
       index += char.length;
     }
@@ -559,13 +656,7 @@ export class TerminalScreenController {
       }
       const push = Math.min(delta - trimmedBottom, state.cursor.row);
       for (let row = 0; row < push; row += 1) {
-        if (this.#scrollbackLimit > 0) {
-          this.#scrollback.push(state.cells[row]!);
-          if (this.#scrollback.length > this.#scrollbackLimit) {
-            this.#releaseGlyphRow(this.#scrollback.shift()!);
-            this.#scrollbackEvictedRows += 1;
-          }
-        }
+        if (this.#scrollbackLimit > 0) this.#pushScrollbackRow(state.cells[row]!);
       }
       const cells = new Array<TerminalScreenCell[]>(rows);
       for (let row = 0; row < rows; row += 1) {
@@ -586,8 +677,13 @@ export class TerminalScreenController {
     // Growing taller pulls recent rows back out of scrollback before padding
     // blank rows at the bottom, keeping inline cursor addressing in step.
     const delta = rows - previousRows;
-    const pulled = Math.min(delta, this.#scrollback.length);
+    const sbLen = this.#scrollback.length - this.#scrollbackHead;
+    const pulled = Math.min(delta, sbLen);
     const restored = pulled > 0 ? this.#scrollback.splice(this.#scrollback.length - pulled, pulled) : [];
+    if (this.#scrollback.length === this.#scrollbackHead) {
+      this.#scrollback = [];
+      this.#scrollbackHead = 0;
+    }
     const cells = new Array<TerminalScreenCell[]>(rows);
     for (let row = 0; row < pulled; row += 1) {
       cells[row] = resizeCellRow(restored[row]!, columns);
@@ -616,6 +712,7 @@ export class TerminalScreenController {
     rows: number,
     savedCursor?: SavedCursorState,
   ): { state: TerminalScreenState; rowShift: number; savedCursor?: TerminalScreenCursor } {
+    this.#compactScrollback();
     const scrollbackCount = this.#scrollback.length;
     const allRows: TerminalScreenCell[][] = [...this.#scrollback, ...state.cells];
     const cursorAbsRow = scrollbackCount + state.cursor.row;
@@ -709,6 +806,7 @@ export class TerminalScreenController {
       this.#scrollbackEvictedRows += trimmed;
     }
     this.#scrollback = nextScrollback;
+    this.#scrollbackHead = 0;
 
     const cells = new Array<TerminalScreenCell[]>(rows);
     for (let row = 0; row < rows; row += 1) {
@@ -785,25 +883,28 @@ export class TerminalScreenController {
   }
 
   scrollbackTextRows(): string[] {
+    this.#compactScrollback();
     return terminalCellRowsToText(this.#scrollback);
   }
 
   /** Styled scrollback rows for renderers that need color-preserving history. */
   scrollbackCellRows(): TerminalScreenCell[][] {
+    this.#compactScrollback();
     return cloneTerminalCellRows(this.#scrollback);
   }
 
   /** Clones only one combined scrollback/live row range for viewport renderers. */
   cellRowsRange(offset: number, count: number): TerminalScreenCell[][] {
-    const totalRows = this.#scrollback.length + this.#state.cells.length;
+    const sbLen = this.#scrollback.length - this.#scrollbackHead;
+    const totalRows = sbLen + this.#state.cells.length;
     const start = clamp(Math.floor(Number.isFinite(offset) ? offset : 0), 0, totalRows);
     const length = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0));
     const end = Math.min(totalRows, start + length);
     const rows = new Array<TerminalScreenCell[]>(end - start);
     for (let index = start; index < end; index += 1) {
-      const source = index < this.#scrollback.length
-        ? this.#scrollback[index]!
-        : this.#state.cells[index - this.#scrollback.length]!;
+      const source = index < sbLen
+        ? this.#scrollback[this.#scrollbackHead + index]!
+        : this.#state.cells[index - sbLen]!;
       rows[index - start] = cloneTerminalCellRow(source);
     }
     return rows;
@@ -817,7 +918,7 @@ export class TerminalScreenController {
       cursorVisible: this.#cursorVisible,
       cursorStyle: { ...this.#cursorStyle },
       privateModes: sortedPrivateModes(this.#privateModes),
-      scrollbackRows: this.#scrollback.length,
+      scrollbackRows: this.#scrollback.length - this.#scrollbackHead,
       alternate: this.alternate,
       title: this.#title,
       workingDirectory: this.#workingDirectory,
@@ -857,8 +958,9 @@ export class TerminalScreenController {
     out += (this.#privateModes.has(7) || !this.#autoWrap ? "\x1b[?7h" : "") + "\x1b[r\x1b[H\x1b[2J";
 
     const maxScrollback = !this.alternate ? Math.max(0, Math.floor(options.includeScrollback ?? 0)) : 0;
-    const scrollbackSlice = maxScrollback > 0 && this.#scrollback.length > 0
-      ? this.#scrollback.slice(-maxScrollback)
+    const sbLen = this.#scrollback.length - this.#scrollbackHead;
+    const scrollbackSlice = maxScrollback > 0 && sbLen > 0
+      ? this.#scrollback.slice(Math.max(this.#scrollbackHead, this.#scrollback.length - maxScrollback))
       : [];
     const rowsToEmit: readonly TerminalScreenCell[][] = scrollbackSlice.length > 0
       ? [...scrollbackSlice, ...this.#state.cells]
@@ -995,7 +1097,7 @@ export class TerminalScreenController {
     const width = terminalGraphicWidth(glyph);
     const cell = this.#styledCell(glyph);
     this.#placeGlyph(cell, width);
-    this.#lastPrintableCell = { ...cell };
+    this.#lastPrintableCell = cell;
     this.#lastPrintableWidth = width;
   }
 
@@ -1220,7 +1322,8 @@ export class TerminalScreenController {
         column += 1;
         continue;
       }
-      if (terminalGraphicWidth(cell?.char ?? " ") === 2) {
+      const ch = cell?.char;
+      if (ch && (ch.length > 1 || ch.charCodeAt(0) >= 0x80) && terminalGraphicWidth(ch) === 2) {
         if (column + 1 < this.#columns && row[column + 1]?.continuation) {
           column += 2;
           continue;
@@ -1264,23 +1367,73 @@ export class TerminalScreenController {
   }
 
   #accountGlyphRow(row: TerminalScreenCell[]): void {
+    if (this.#retainedGlyphExtraUtf16Units === 0) return;
+    this.#scanGlyphRow(row);
+  }
+
+  #scanGlyphRow(row: TerminalScreenCell[]): void {
     let extra = 0;
-    for (const cell of row) extra += glyphExtra(cell);
-    this.#retainedGlyphExtraUtf16Units += extra - (this.#rowGlyphExtras.get(row) ?? 0);
-    this.#rowGlyphExtras.set(row, extra);
+    for (let index = 0; index < row.length; index += 1) {
+      const length = row[index]!.char.length;
+      if (length > 2) extra += length - 2;
+    }
+    const previous = this.#rowGlyphExtras.get(row) ?? 0;
+    if (extra !== previous) {
+      this.#retainedGlyphExtraUtf16Units += extra - previous;
+      if (extra > 0) this.#rowGlyphExtras.set(row, extra);
+      else this.#rowGlyphExtras.delete(row);
+    }
   }
 
   #releaseGlyphRow(row: TerminalScreenCell[]): void {
-    this.#retainedGlyphExtraUtf16Units -= this.#rowGlyphExtras.get(row) ?? 0;
-    this.#rowGlyphExtras.delete(row);
+    if (this.#retainedGlyphExtraUtf16Units === 0) return;
+    const extra = this.#rowGlyphExtras.get(row);
+    if (extra) {
+      this.#retainedGlyphExtraUtf16Units -= extra;
+      this.#rowGlyphExtras.delete(row);
+    }
   }
 
   #recountGlyphs(): void {
     this.#retainedGlyphExtraUtf16Units = 0;
     this.#rowGlyphExtras = new WeakMap();
-    for (const row of this.#state.cells) this.#accountGlyphRow(row);
-    for (const row of this.#mainState?.cells ?? []) this.#accountGlyphRow(row);
-    for (const row of this.#scrollback) this.#accountGlyphRow(row);
+    for (const row of this.#state.cells) this.#scanGlyphRow(row);
+    for (const row of this.#mainState?.cells ?? []) this.#scanGlyphRow(row);
+    for (let index = this.#scrollbackHead; index < this.#scrollback.length; index += 1) {
+      this.#scanGlyphRow(this.#scrollback[index]!);
+    }
+  }
+
+  #pushScrollbackRow(row: TerminalScreenCell[]): void {
+    this.#scrollback.push(row);
+    if (this.#scrollback.length - this.#scrollbackHead > this.#scrollbackLimit) {
+      const evicted = this.#scrollback[this.#scrollbackHead]!;
+      this.#scrollback[this.#scrollbackHead] = undefined!;
+      this.#scrollbackHead += 1;
+      if (this.#scrollbackHead >= 1024 && this.#scrollbackHead * 2 >= this.#scrollback.length) {
+        this.#scrollback = this.#scrollback.slice(this.#scrollbackHead);
+        this.#scrollbackHead = 0;
+      }
+      this.#releaseGlyphRow(evicted);
+      this.#scrollbackEvictedRows += 1;
+    }
+  }
+
+  #compactScrollback(): void {
+    if (this.#scrollbackHead > 0) {
+      this.#scrollback = this.#scrollback.slice(this.#scrollbackHead);
+      this.#scrollbackHead = 0;
+    }
+  }
+
+  #clearScrollback(): void {
+    if (this.#retainedGlyphExtraUtf16Units > 0) {
+      for (let index = this.#scrollbackHead; index < this.#scrollback.length; index += 1) {
+        this.#releaseGlyphRow(this.#scrollback[index]!);
+      }
+    }
+    this.#scrollback = [];
+    this.#scrollbackHead = 0;
   }
 
   #rejectGlyph(): void {
@@ -1855,6 +2008,7 @@ export class TerminalScreenController {
   }
 
   #styledCell(char: string): TerminalScreenCell {
+    if (this.#styleEmpty && !this.#hyperlink) return char === " " ? BLANK_CELL : { char };
     const cell: TerminalScreenCell = { char, ...this.#style };
     if (this.#hyperlink) cell.hyperlink = this.#hyperlink;
     return cell;
@@ -1960,6 +2114,7 @@ export class TerminalScreenController {
       row: clamp(saved.row, 0, this.#rows - 1),
     };
     this.#style = { ...saved.style };
+    this.#styleEmpty = Object.keys(this.#style).length === 0;
     this.#originMode = saved.originMode;
     this.#autoWrap = saved.autoWrap;
     this.#pendingWrap = saved.pendingWrap && this.#state.cursor.column === this.#columns - 1;
@@ -2024,6 +2179,89 @@ export class TerminalScreenController {
     }
   }
 
+  #applyPlainSgr(text: string, start: number, end: number): void {
+    let pos = start;
+    while (true) {
+      let value = 0;
+      let digits = 0;
+      while (pos < end) {
+        const code = text.charCodeAt(pos);
+        if (code === 0x3b) break;
+        value = value * 10 + (code - 0x30);
+        digits += 1;
+        pos += 1;
+      }
+      const hasMore = pos < end;
+      if (hasMore) pos += 1;
+      if (value === 38 || value === 48 || value === 58) {
+        if (!hasMore) break;
+        let mode = 0;
+        while (pos < end) {
+          const code = text.charCodeAt(pos);
+          if (code === 0x3b) break;
+          mode = mode * 10 + (code - 0x30);
+          pos += 1;
+        }
+        const afterMode = pos < end;
+        if (afterMode) pos += 1;
+        if (mode === 2) {
+          let valid = true;
+          let count = 0;
+          let red = 0;
+          let green = 0;
+          let blue = 0;
+          let nextExists = afterMode;
+          while (nextExists && count < 3) {
+            let channel = 0;
+            let channelDigits = 0;
+            while (pos < end) {
+              const code = text.charCodeAt(pos);
+              if (code === 0x3b) break;
+              channel = channel * 10 + (code - 0x30);
+              channelDigits += 1;
+              pos += 1;
+            }
+            if (channelDigits === 0 || !Number.isSafeInteger(channel)) valid = false;
+            const byte = channel > 255 ? 255 : channel;
+            if (count === 0) red = byte;
+            else if (count === 1) green = byte;
+            else blue = byte;
+            count += 1;
+            nextExists = pos < end;
+            if (nextExists) pos += 1;
+          }
+          if (valid && count === 3) {
+            this.#applySgrColor(value, encodeTerminalRgbColor(red, green, blue));
+          }
+          if (!nextExists) break;
+          continue;
+        }
+        if (mode === 5) {
+          if (!afterMode) break;
+          let palette = 0;
+          let paletteDigits = 0;
+          while (pos < end) {
+            const code = text.charCodeAt(pos);
+            if (code === 0x3b) break;
+            palette = palette * 10 + (code - 0x30);
+            paletteDigits += 1;
+            pos += 1;
+          }
+          if (paletteDigits > 0 && Number.isSafeInteger(palette)) {
+            this.#applySgrColor(value, encodeTerminalIndexedColor(palette > 255 ? 255 : palette));
+          }
+          if (pos >= end) break;
+          pos += 1;
+          continue;
+        }
+        if (!afterMode) break;
+        continue;
+      }
+      this.#applySgrCode(digits > 0 ? value : 0);
+      if (!hasMore) break;
+    }
+  }
+
   #applySgr(body: string): void {
     const values = sgrParameters(body);
     for (let index = 0; index < values.length; index += 1) {
@@ -2037,6 +2275,7 @@ export class TerminalScreenController {
             this.#style.underline = true;
             this.#style.underlineStyle =
               (["solid", "double", "wavy", "dotted", "dashed"] as const)[Number(parts[1]) - 1];
+            this.#styleEmpty = false;
           }
         }
         continue;
@@ -2048,44 +2287,69 @@ export class TerminalScreenController {
           : parsed.palette !== undefined
           ? encodeTerminalIndexedColor(parsed.palette)
           : undefined;
-        if (color !== undefined) {
-          if (value === 38) this.#style.foreground = color;
-          else if (value === 48) this.#style.background = color;
-          else this.#style.underlineColor = color;
-        }
+        if (color !== undefined) this.#applySgrColor(value, color);
         index += parsed.consumed - 1;
         continue;
       }
       if (parts.length > 1) continue;
-      if (value === 0) this.#style = {};
-      else if (value === 1) this.#style.bold = true;
-      else if (value === 2) this.#style.dim = true;
-      else if (value === 3) this.#style.italic = true;
-      else if (value === 4 || value === 21) {
-        this.#style.underline = true;
-        if (value === 21) this.#style.underlineStyle = "double";
-        else delete this.#style.underlineStyle;
-      } else if (value === 7) this.#style.inverse = true;
-      else if (value === 9) this.#style.strikethrough = true;
-      else if (value === 22) {
-        this.#style.bold = false;
-        delete this.#style.dim;
-      } else if (value === 23) delete this.#style.italic;
-      else if (value === 24) {
-        delete this.#style.underline;
-        delete this.#style.underlineStyle;
-      } else if (value === 27) delete this.#style.inverse;
-      else if (value === 29) delete this.#style.strikethrough;
-      else if (value === 53) this.#style.overline = true;
-      else if (value === 55) delete this.#style.overline;
-      else if (value === 59) delete this.#style.underlineColor;
-      else if (value >= 30 && value <= 37) this.#style.foreground = value;
-      else if (value >= 90 && value <= 97) this.#style.foreground = value;
-      else if (value === 39) delete this.#style.foreground;
-      else if (value >= 40 && value <= 47) this.#style.background = value;
-      else if (value >= 100 && value <= 107) this.#style.background = value;
-      else if (value === 49) delete this.#style.background;
+      this.#applySgrCode(value);
     }
+  }
+
+  #applySgrColor(target: 38 | 48 | 58, color: number): void {
+    if (target === 38) this.#style.foreground = color;
+    else if (target === 48) this.#style.background = color;
+    else this.#style.underlineColor = color;
+    this.#styleEmpty = false;
+  }
+
+  #applySgrCode(value: number): void {
+    if (value === 0) {
+      this.#style = {};
+      this.#styleEmpty = true;
+    } else if (value === 1) {
+      this.#style.bold = true;
+      this.#styleEmpty = false;
+    } else if (value === 2) {
+      this.#style.dim = true;
+      this.#styleEmpty = false;
+    } else if (value === 3) {
+      this.#style.italic = true;
+      this.#styleEmpty = false;
+    } else if (value === 4 || value === 21) {
+      this.#style.underline = true;
+      if (value === 21) this.#style.underlineStyle = "double";
+      else delete this.#style.underlineStyle;
+      this.#styleEmpty = false;
+    } else if (value === 7) {
+      this.#style.inverse = true;
+      this.#styleEmpty = false;
+    } else if (value === 9) {
+      this.#style.strikethrough = true;
+      this.#styleEmpty = false;
+    } else if (value === 22) {
+      this.#style.bold = false;
+      delete this.#style.dim;
+      this.#styleEmpty = false;
+    } else if (value === 23) delete this.#style.italic;
+    else if (value === 24) {
+      delete this.#style.underline;
+      delete this.#style.underlineStyle;
+    } else if (value === 27) delete this.#style.inverse;
+    else if (value === 29) delete this.#style.strikethrough;
+    else if (value === 53) {
+      this.#style.overline = true;
+      this.#styleEmpty = false;
+    } else if (value === 55) delete this.#style.overline;
+    else if (value === 59) delete this.#style.underlineColor;
+    else if ((value >= 30 && value <= 37) || (value >= 90 && value <= 97)) {
+      this.#style.foreground = value;
+      this.#styleEmpty = false;
+    } else if (value === 39) delete this.#style.foreground;
+    else if ((value >= 40 && value <= 47) || (value >= 100 && value <= 107)) {
+      this.#style.background = value;
+      this.#styleEmpty = false;
+    } else if (value === 49) delete this.#style.background;
   }
 
   #eraseDisplay(mode: number): void {
@@ -2101,8 +2365,7 @@ export class TerminalScreenController {
       // A full-row fill cannot leave half a pair, so no repair is needed here.
       // ED 3 additionally drops saved lines, matching xterm.
       if (mode === 3) {
-        for (const row of this.#scrollback) this.#releaseGlyphRow(row);
-        this.#scrollback = [];
+        this.#clearScrollback();
         this.#scrollbackClearedCount += 1;
       }
       return;
@@ -2288,21 +2551,21 @@ export class TerminalScreenController {
       }
       return;
     }
+    const cells = this.#state.cells;
+    // Inline TUIs scroll transcript rows above a fixed composer/footer.
+    // Like tmux/Ghostty, retain rows leaving the top of the main screen even
+    // when the scrolling region stops above the last physical row.
+    const keepScrollback = top === 0 && !this.alternate && this.#scrollbackLimit > 0;
     for (let index = 0; index < amount; index += 1) {
-      const shifted = this.#state.cells.splice(top, 1)[0] ?? blankRow(this.#columns);
-      // Inline TUIs scroll transcript rows above a fixed composer/footer.
-      // Like tmux/Ghostty, retain rows leaving the top of the main screen even
-      // when the scrolling region stops above the last physical row.
-      if (top === 0 && !this.alternate && this.#scrollbackLimit > 0) {
-        this.#scrollback.push(shifted);
-        if (this.#scrollback.length > this.#scrollbackLimit) {
-          this.#releaseGlyphRow(this.#scrollback.shift()!);
-          this.#scrollbackEvictedRows += 1;
-        }
-      } else {
-        this.#releaseGlyphRow(shifted);
-      }
-      this.#state.cells.splice(bottom, 0, this.#eraseRow());
+      const shifted = cells[top + index] ?? blankRow(this.#columns);
+      if (keepScrollback) this.#pushScrollbackRow(shifted);
+      else this.#releaseGlyphRow(shifted);
+    }
+    for (let row = top; row <= bottom - amount; row += 1) {
+      cells[row] = cells[row + amount]!;
+    }
+    for (let row = bottom - amount + 1; row <= bottom; row += 1) {
+      cells[row] = this.#eraseRow();
     }
   }
 
@@ -2349,8 +2612,10 @@ export class TerminalScreenController {
   #reset(): void {
     this.#mainState = undefined;
     this.#scrollback = [];
+    this.#scrollbackHead = 0;
     this.#scrollbackClearedCount += 1;
     this.#style = {};
+    this.#styleEmpty = true;
     this.#savedCursor = {};
     this.#title = undefined;
     this.#workingDirectory = undefined;
@@ -2908,8 +3173,14 @@ export interface TerminalSynchronizedOutputSnapshot {
 /** Options for {@linkcode TerminalSynchronizedOutputController}. */
 export interface TerminalSynchronizedOutputControllerOptions {
   readonly screen: TerminalScreenController;
-  /** Maximum hold duration before releasing live frames if a child never closes mode 2026. Defaults to 150 ms. */
+  /** Inactivity timeout before releasing live frames if a child stalls inside mode 2026. Defaults to 150 ms. */
   readonly timeoutMs?: number;
+  /**
+   * Maximum total hold duration across active streaming chunks before releasing
+   * live frames. While chunks keep arriving inside an open mode 2026 block, the
+   * inactivity timer refreshes up to this ceiling. Defaults to `timeoutMs`.
+   */
+  readonly maxHoldMs?: number;
   /** Invoked when the safety timeout releases a held snapshot so the renderer repaints. */
   readonly onTimeout?: () => void;
 }
@@ -2918,14 +3189,17 @@ export interface TerminalSynchronizedOutputControllerOptions {
  * Reusable DEC synchronized output (mode 2026) frame holder for any terminal
  * renderer (`exomux`, `exowebtui`, embedded shells). Freezes the last complete
  * frame across split `?2026h ... ?2026l` chunks so repaint ticks never draw
- * mid-erase or mid-redraw states, bounded by a safety timeout.
+ * mid-erase or mid-redraw states, bounded by an inactivity timeout and an
+ * optional total streaming ceiling.
  */
 export class TerminalSynchronizedOutputController {
   readonly #screen: TerminalScreenController;
   readonly #timeoutMs: number;
+  readonly #maxHoldMs: number;
   readonly #onTimeout?: () => void;
   #snapshot?: TerminalSynchronizedOutputSnapshot;
   #timer?: ReturnType<typeof setTimeout>;
+  #holdDeadline = 0;
   #timedOut = false;
   #lastStableFrame?: TerminalSynchronizedOutputSnapshot;
   #pendingPreSnapshot?: TerminalSynchronizedOutputSnapshot;
@@ -2933,6 +3207,7 @@ export class TerminalSynchronizedOutputController {
   constructor(options: TerminalSynchronizedOutputControllerOptions) {
     this.#screen = options.screen;
     this.#timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? 150));
+    this.#maxHoldMs = Math.max(this.#timeoutMs, Math.floor(options.maxHoldMs ?? this.#timeoutMs));
     this.#onTimeout = options.onTimeout;
   }
 
@@ -2965,17 +3240,23 @@ export class TerminalSynchronizedOutputController {
       return true;
     }
     if (!live || this.#timedOut) return true;
-    if (this.#snapshot) return false;
+    if (this.#snapshot) {
+      if (this.#maxHoldMs > this.#timeoutMs) {
+        const remaining = this.#holdDeadline - performance.now();
+        if (remaining <= 0) {
+          this.#timedOut = true;
+          this.#clearSnapshot();
+          return true;
+        }
+        this.#armTimer(Math.min(this.#timeoutMs, remaining));
+      }
+      return false;
+    }
     const hold = preSnapshot ?? this.#lastStableFrame;
     if (!hold) return true;
     this.#snapshot = hold;
-    this.#timer = setTimeout(() => {
-      this.#timer = undefined;
-      if (!this.#snapshot) return;
-      this.#timedOut = true;
-      this.#snapshot = undefined;
-      this.#onTimeout?.();
-    }, this.#timeoutMs);
+    this.#holdDeadline = performance.now() + this.#maxHoldMs;
+    this.#armTimer(this.#timeoutMs);
     return false;
   }
 
@@ -2999,11 +3280,23 @@ export class TerminalSynchronizedOutputController {
     this.reset();
   }
 
+  #armTimer(delayMs: number): void {
+    if (this.#timer !== undefined) clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      if (!this.#snapshot) return;
+      this.#timedOut = true;
+      this.#snapshot = undefined;
+      this.#onTimeout?.();
+    }, Math.max(1, Math.floor(delayMs)));
+  }
+
   #clearSnapshot(): void {
     if (this.#timer !== undefined) {
       clearTimeout(this.#timer);
       this.#timer = undefined;
     }
+    this.#holdDeadline = 0;
     this.#snapshot = undefined;
   }
 }

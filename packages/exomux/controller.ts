@@ -4488,7 +4488,8 @@ function createTerminalRuntime(
   const renderRevision = new Signal(0);
   const syncOutput = new TerminalSynchronizedOutputController({
     screen,
-    timeoutMs: 500,
+    timeoutMs: 1_500,
+    maxHoldMs: 5_000,
     onTimeout: () => {
       renderRevision.value += 1;
     },

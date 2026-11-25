@@ -291,6 +291,12 @@ export class ExomuxProtocolError extends Error {
 }
 
 const ENCODER = new TextEncoder();
+type NativeBase64Uint8Array = Uint8Array & { toBase64(): string };
+type NativeBase64Uint8ArrayConstructor = typeof Uint8Array & {
+  fromBase64(input: string, options?: { lastChunkHandling?: "loose" | "strict" | "stop-before-partial" }): Uint8Array;
+};
+const HAS_NATIVE_BASE64 = typeof (Uint8Array.prototype as Partial<NativeBase64Uint8Array>).toBase64 === "function" &&
+  typeof (Uint8Array as Partial<NativeBase64Uint8ArrayConstructor>).fromBase64 === "function";
 const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
 const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -324,6 +330,7 @@ export function encodeExomuxData(data: string | Uint8Array): string {
   if (bytes.byteLength > EXOMUX_PROTOCOL_LIMITS.outputBytes) {
     throw new ExomuxProtocolError("data-too-large", "Terminal data exceeds the protocol quota.");
   }
+  if (HAS_NATIVE_BASE64) return (bytes as NativeBase64Uint8Array).toBase64();
   let binary = "";
   for (let index = 0; index < bytes.length; index += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
@@ -336,7 +343,22 @@ export function decodeExomuxData(
   data: string,
   maxBytes = EXOMUX_PROTOCOL_LIMITS.inputBytes,
 ): Uint8Array {
-  if (typeof data !== "string" || data.length > Math.ceil(maxBytes / 3) * 4 || !BASE64_PATTERN.test(data)) {
+  if (typeof data !== "string" || data.length > Math.ceil(maxBytes / 3) * 4 || (data.length & 3) !== 0) {
+    throw new ExomuxProtocolError("invalid-data", "Terminal data must be bounded canonical base64.");
+  }
+  if (HAS_NATIVE_BASE64) {
+    let bytes: Uint8Array;
+    try {
+      bytes = (Uint8Array as NativeBase64Uint8ArrayConstructor).fromBase64(data, { lastChunkHandling: "strict" });
+    } catch {
+      throw new ExomuxProtocolError("invalid-data", "Terminal data must be bounded canonical base64.");
+    }
+    if (bytes.byteLength > maxBytes || Math.ceil(bytes.byteLength / 3) * 4 !== data.length) {
+      throw new ExomuxProtocolError("invalid-data", "Terminal data must be bounded canonical base64.");
+    }
+    return bytes;
+  }
+  if (!BASE64_PATTERN.test(data)) {
     throw new ExomuxProtocolError("invalid-data", "Terminal data must be bounded canonical base64.");
   }
   let binary: string;

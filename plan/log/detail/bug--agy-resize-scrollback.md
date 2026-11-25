@@ -103,3 +103,73 @@ as an uncaught error and crashed Exomux.
 - Strengthened the mounted drag-resize regression test in `packages/exomux/tests/app.test.ts` to wait for
   `windowProjection` dependency tracking, drag to a genuinely larger rect, emit child output mid-drag, assert
   `dragResult.handled === true`, and verify no `renderRevision` recursion occurs.
+
+## 2026-11-25 — Eliminate long-backscroll `agy` resize slowdown & mid-transcript scroll flash (13.5× pipeline speedup)
+
+### Prompt
+
+User reported: "agy is still doing some wacky scroll behavior that slows things down a lot" on chats with a long
+backscroll, and asked to troubleshoot read-only against an inactive `agy` conversation in a dedicated isolated Exomux
+session.
+
+### Empirical findings (read-only live capture of 38.7 MB inactive chat `aee3f7f9-...`)
+
+1. **What `agy` emits on resize (both width and height-only):**
+   - On any `SIGWINCH`, `agy` clears history (`ESC[2J ESC[3J ESC[H`) and replays its entire ~12,168-line conversation
+     (`6.1–7.1 MB` raw ANSI, `492,559` SGR sequences — 97.2% of escapes — and `1,908` BEL-terminated OSC 8 hyperlinks,
+     `10,410` `CSI K` line erases) inside a `DECSET 2026` synchronized-output block (`?2026h ... ?2026l`), with up to a
+     `588–1,000 ms` gap between the opening and closing writes.
+   - Idle (`0 B/2s`) and typing (`171 B`) emit no scroll bursts; the slowdown and visible mid-transcript scroll replay
+     occur specifically when `agy` emits those multi-megabyte `?2026h ... ?2026l` full-history redraws.
+2. **Measured Exomux CPU hotspots on the captured `6.64 MB` `agy` burst (64 KiB protocol chunks):**
+   - Client `TerminalScreenController.write()` (`scrollbackLimit=2000`): **`1,894 ms`** (per-char graphic/grapheme
+     checks, `sgrParameters().split(";")` + `sgrColor()` allocations × 492k, O(2000) `#scrollback.shift()` × 10.5k, and
+     `#repairRow` running `measureCharacterWidth` on 1.33M ASCII cells across 10.4k `CSI K` erases).
+   - Daemon shadow `TerminalScreenController.write()` (`scrollbackLimit=200`): **`1,759 ms`**.
+   - Daemon `TerminalModeTracker.write()`: **`613 ms`** (parsing 492k SGRs it discards, plus quadratic double-`indexOf`
+     in `parseOscSequence` across 1.9k BEL-only OSCs, plus V8 TurboFan OOB `charCodeAt` deopt loops on split chunks).
+   - Exomux wire base64 (`encodeExomuxData` + `decodeExomuxData` × 2 via `String.fromCharCode`/`btoa`/`atob`/regex
+     round-trip): **`~800 ms`**.
+   - Combined Exomux CPU per resize: **`~5.07 seconds`**, while `TerminalSynchronizedOutputController`'s fixed `500 ms`
+     hold expired mid-stream and visibly scrolled mid-transcript frames across the window for seconds.
+
+### Changes implemented
+
+1. **`src/runtime/terminal_sequences.ts`:**
+   - Dispatched `parseTerminalControlSequence` on `charCodeAt(start)` + `charCodeAt(start + 1)` with CSI (`[`) checked
+     first, added explicit bounds checks before every `charCodeAt` (eliminating V8 TurboFan eager OOB deopts), and
+     replaced double unbounded `indexOf` in `parseOscSequence` with a single linear scan to BEL or ST.
+2. **`src/runtime/terminal_modes.ts`:**
+   - Added a bounds-checked, zero-allocation fast-skip for plain unmarked CSI sequences without intermediates (SGR,
+     cursor moves, erases) in `TerminalModeTracker.write()`.
+3. **`src/runtime/terminal_screen.ts`:**
+   - Added a zero-allocation plain CSI SGR fast path (`#applyPlainSgr`, sharing `#applySgrCode` with colon-subparam
+     `#applySgr`) and `#styleEmpty` tracking so unstyled spaces reuse `BLANK_CELL` without object spread.
+   - Added a tight printable-ASCII run fast path inside `#writeDecoded` preserving wide-pair breaking, combining-mark
+     attachment (`#graphemeCell`), `CSI b` (`#lastPrintableCell`), soft-wrap, and `pendingWrap`.
+   - Replaced O(N) `#scrollback.shift()` with an O(1) `#scrollbackHead` ring offset (amortized compaction at ≥1,024
+     evictions), shifted `#scrollRegionUp` rows in-place without `.splice()`, skipped ASCII cells in `#repairRow`, and
+     early-returned in `#accountGlyphRow`/`#releaseGlyphRow` when `#retainedGlyphExtraUtf16Units === 0`.
+   - Added optional `maxHoldMs` on `TerminalSynchronizedOutputControllerOptions` so active streaming chunks inside an
+     open `?2026h` refresh the inactivity `timeoutMs` timer up to `maxHoldMs`.
+4. **`packages/exomux/protocol.ts` & `packages/exomux/controller.ts`:**
+   - Used native `Uint8Array.prototype.toBase64` / `Uint8Array.fromBase64(..., { lastChunkHandling: "strict" })` with an
+     O(1) canonical-length whitespace guard (falling back to `btoa`/`atob` where unavailable).
+   - Configured Exomux terminal `TerminalSynchronizedOutputController` with `timeoutMs: 1_500` and `maxHoldMs: 5_000` so
+     `agy`'s multi-megabyte `?2026h ... ?2026l` redraws stay frozen across its inter-chunk gap and snap atomically to
+     the bottom prompt with zero mid-transcript scroll flash.
+
+### Measured results & verification
+
+- **Bit-exact differential check** on the real `6.64 MB` `agy` capture (all 35 live rows, all 2,000 scrollback rows,
+  styles, cursor, glyph counts, private modes, mode preamble): **100% identical** (both single-write and 64 KiB
+  chunked).
+- **End-to-end 64 KiB pipeline timing on `6.64 MB` capture:**
+  - `TerminalModeTracker`: `613 ms` -> **`47–59 ms`** (~11× faster)
+  - Daemon `TerminalScreenController` (`sb=200`): `1,759 ms` -> **`154 ms`** (11.4× faster)
+  - Client `TerminalScreenController` (`sb=2000`): `1,894 ms` -> **`158 ms`** (12.0× faster)
+  - Base64 encode + decode: `~800 ms` -> **`3.5 ms`** (~228× faster)
+  - Combined Exomux CPU: **`~5,066 ms` -> `375 ms` (13.5× faster)**
+- **Live isolated `exomux` + read-only `agy` (38.7 MB chat) verification:** both `[M]` Maximize and scrollback -> `[R]`
+  Restore held cleanly with **zero mid-transcript scroll flash**, exited `[SCROLL]` immediately on resize, and snapped
+  directly to the bottom prompt.

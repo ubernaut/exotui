@@ -1830,3 +1830,38 @@ Deno.test("exomux host restores rotated replays from its shadow screen snapshot 
 
   await host.shutdown();
 });
+
+Deno.test("exomux base64 codec round-trips binary chunks and rejects non-canonical or whitespace input", () => {
+  const sample = new Uint8Array(256);
+  for (let i = 0; i < 256; i += 1) sample[i] = i;
+  const encoded = encodeExomuxData(sample);
+  assertEquals(decodeExomuxData(encoded), sample);
+  assertEquals(decodeExomuxData(encodeExomuxData(new Uint8Array(0))), new Uint8Array(0));
+  assertEquals(decodeExomuxData(encodeExomuxData("f")), new Uint8Array([0x66]));
+  assertEquals(decodeExomuxData(encodeExomuxData("fo")), new Uint8Array([0x66, 0x6f]));
+
+  for (
+    const invalid of [
+      "AA", // missing padding
+      "AAA", // missing padding
+      "AB==", // non-zero padding bits
+      "Zh==", // non-zero padding bits
+      "AAAA ", // trailing whitespace
+      "AA\nAA", // embedded newline
+      "AAAA    ", // whitespace-padded multiple of 4
+      "AA= ", // whitespace inside quantum
+      "AA==AA==", // mid-string padding
+      "AA-A", // base64url alphabet
+      "AA_A", // base64url alphabet
+      "A===", // invalid quantum
+    ]
+  ) {
+    let threw = false;
+    try {
+      decodeExomuxData(invalid);
+    } catch {
+      threw = true;
+    }
+    assert(threw, `expected decodeExomuxData(${JSON.stringify(invalid)}) to reject`);
+  }
+});

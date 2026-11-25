@@ -137,3 +137,22 @@ Deno.test("mode tracker preserves DECSCUSR cursor shape across rotated replays a
   assertEquals(tracker.inspect().cursorStyleCode, 0);
   assertEquals(tracker.preamble(), "");
 });
+
+Deno.test("mode tracker fast-skips heavy plain CSI/SGR/OSC traffic while preserving split sticky controls", () => {
+  const tracker = new ExomuxTerminalModeTracker();
+  const burst = "\x1b[38;2;169;177;214mhello \x1b[m\x1b]8;;https://example.com\x07link\x1b]8;;\x07\x1b[K\r\n".repeat(
+    500,
+  );
+  const stream = `\x1b[?2004h${burst}\x1b[>5u\x1b[5 q\x1b[?1006h${burst}\x1b[?25l`;
+  // Feed in odd 7-byte slices so plain CSIs, OSCs, and sticky controls all split across boundaries.
+  for (let offset = 0; offset < stream.length; offset += 7) {
+    tracker.write(stream.slice(offset, offset + 7));
+  }
+  assertEquals(tracker.inspect(), {
+    modes: [1006, 2004],
+    cursorVisible: false,
+    cursorStyleCode: 5,
+  });
+  assert(tracker.preamble().includes("\x1b[=5;1u"));
+  assert(tracker.preamble().includes("\x1b[5 q"));
+});

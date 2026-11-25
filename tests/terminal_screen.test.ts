@@ -7,7 +7,11 @@ import {
   type TerminalScrollbackCommandAction,
   terminalScrollbackCommands,
 } from "../src/app/terminal_commands.ts";
-import { serializeTerminalScreenSnapshot, TerminalScreenController } from "../src/runtime/terminal_screen.ts";
+import {
+  serializeTerminalScreenSnapshot,
+  TerminalScreenController,
+  TerminalSynchronizedOutputController,
+} from "../src/runtime/terminal_screen.ts";
 import { TerminalScrollbackController } from "../src/runtime/terminal_scrollback.ts";
 import { parseTerminalControlSequence, parseTerminalParams } from "../src/runtime/terminal_sequences.ts";
 import {
@@ -1566,4 +1570,172 @@ Deno.test("TerminalScrollbackController snaps to live on CSI 3 J clear and optio
   }
   assertEquals(scrollback.mode, "live");
   assertEquals(scrollback.inspect().visibleRows, ["replayed-7", "replayed-8", "replayed-9", "replayed-10"]);
+});
+
+Deno.test("TerminalScreenController fast SGR path matches extended, malformed, colon, and pending-wrap semantics", () => {
+  const screen = new TerminalScreenController({ columns: 8, rows: 3 });
+  // Truecolor + indexed + underline color + combined reset + clamped >255 + empty-reset forms
+  screen.write("\x1b[1;38;2;10;20;300;48;5;200;58;2;1;2;3mA");
+  // Malformed/truncated extended colors must consume their parameters without resetting or setting color
+  screen.write("\x1b[38;2;1;;3;3mB");
+  screen.write("\x1b[38;5;mC");
+  screen.write("\x1b[38;9;4mD");
+  screen.write("\x1b[38;2;1;2mE");
+  screen.write("\x1b[4:3;38:2::4:5:6mF");
+  screen.write("\x1b[mG");
+  // Pending wrap at right edge must survive plain SGR and wrap cleanly on the next printable char.
+  screen.write("\x1b[38;2;12;34;56mH\x1b[mI");
+
+  const row0 = screen.cellRows()[0]!;
+  const row1 = screen.cellRows()[1]!;
+  assertEquals(row0[0], {
+    char: "A",
+    bold: true,
+    foreground: encodeTerminalRgbColor(10, 20, 255),
+    background: encodeTerminalIndexedColor(200),
+    underlineColor: encodeTerminalRgbColor(1, 2, 3),
+  });
+  // B kept A's foreground/background and picked up italic (3) after consuming 5 params of malformed 38;2;1;;3
+  assertEquals(row0[1]?.char, "B");
+  assertEquals(row0[1]?.italic, true);
+  assertEquals(row0[1]?.foreground, encodeTerminalRgbColor(10, 20, 255));
+  // C did not reset style on empty 38;5;
+  assertEquals(row0[2]?.char, "C");
+  assertEquals(row0[2]?.bold, true);
+  // D consumed unknown mode 9 and applied underline (4)
+  assertEquals(row0[3]?.char, "D");
+  assertEquals(row0[3]?.underline, true);
+  // E kept style after truncated 38;2;1;2
+  assertEquals(row0[4]?.char, "E");
+  assertEquals(row0[4]?.underline, true);
+  // F used colon fallback (curly underline + colon RGB)
+  assertEquals(row0[5]?.char, "F");
+  assertEquals(row0[5]?.underlineStyle, "wavy");
+  assertEquals(row0[5]?.foreground, encodeTerminalRgbColor(4, 5, 6));
+  // G reset cleanly via \x1b[m
+  assertEquals(row0[6], { char: "G" });
+  // H filled last column with deferred wrap preserved across \x1b[m; I wrapped to row 1 col 0
+  assertEquals(row0[7]?.char, "H");
+  assertEquals(row0[7]?.softWrapped, true);
+  assertEquals(row0[7]?.foreground, encodeTerminalRgbColor(12, 34, 56));
+  assertEquals(row1[0], { char: "I" });
+
+  // Chunk-split SGRs across write boundaries must parse identically.
+  const split = new TerminalScreenController({ columns: 8, rows: 2 });
+  for (const part of ["\x1b[38;2;1", "23;45", ";67mX\x1b[", "mY"]) split.write(part);
+  assertEquals(split.cellRows()[0]![0]?.foreground, encodeTerminalRgbColor(123, 45, 67));
+  assertEquals(split.cellRows()[0]![1], { char: "Y" });
+});
+
+Deno.test("TerminalScreenController ASCII run fast path preserves wide pairs, combining marks, REP, and ring compaction", () => {
+  const screen = new TerminalScreenController({ columns: 12, rows: 3, scrollbackLimit: 1200 });
+  // Place wide glyphs then overwrite both owner and continuation halves from an ASCII run.
+  screen.write("ab中cd漢ef");
+  screen.write("\x1b[1;3HXY"); // overwrites 中 (col 2-3)
+  screen.write("\x1b[1;8HZ"); // overwrites continuation half of 漢 (col 7) -> blanks owner at col 6
+  assertEquals(screen.textRows()[0], "abXYcd Zef");
+
+  // Combining mark immediately after an ASCII run attaches to the last ASCII cell, and CSI b repeats it.
+  screen.write("\x1b[2;1Hcafe\u0301\x1b[2b");
+  assertEquals(screen.cellRows()[1]![3]?.char, "e\u0301");
+  assertEquals(screen.cellRows()[1]![4]?.char, "e\u0301");
+  assertEquals(screen.cellRows()[1]![5]?.char, "e\u0301");
+
+  // Push >2,500 lines (including multi-UTF-16 emoji clusters) to trigger multiple ring compactions (>1024 head).
+  screen.write("\x1b[3;1H");
+  for (let line = 1; line <= 2_600; line += 1) {
+    screen.write(`\r\n${line === 2_599 ? "👨‍👩‍👧‍👦" : "L"}-${line}`);
+  }
+  assertEquals(screen.scrollbackRows, 1200);
+  assertEquals(screen.scrollbackEvictedRows, 1400);
+  const firstRetained = screen.cellRowsRange(0, 1)[0]!.map((c) => c.char).join("").trimEnd();
+  const lastScrollback = screen.cellRowsRange(1199, 1)[0]!.map((c) => c.char).join("").trimEnd();
+  assertEquals(firstRetained, "L-1398");
+  assertEquals(lastScrollback, "L-2597");
+  assertEquals(screen.scrollbackTextRows()[0], "L-1398");
+  assertEquals(screen.scrollbackTextRows()[1199], "L-2597");
+  assertEquals(screen.inspectGlyphs().retainedGlyphExtraUtf16Units > 0, true);
+
+  // Growing viewport pulls the most recent scrollback row cleanly from the ring tail.
+  screen.resize(12, 4);
+  assertEquals(screen.scrollbackRows, 1199);
+  assertEquals(screen.textRows()[0], "L-2597");
+
+  // CSI 3 J clears ring + head cleanly and releases retained glyph extras in scrollback.
+  screen.write("\r\n\r\n\r\n\r\n"); // push emoji row into scrollback
+  screen.write("\x1b[2J\x1b[3J\x1b[H");
+  assertEquals(screen.scrollbackRows, 0);
+  assertEquals(screen.inspectGlyphs().retainedGlyphExtraUtf16Units, 0);
+});
+
+Deno.test("TerminalSynchronizedOutputController extends active streaming holds up to maxHoldMs and still times out on stalls", async () => {
+  const screen = new TerminalScreenController({ columns: 20, rows: 3 });
+  screen.write("stable-frame");
+  let timeouts = 0;
+  const sync = new TerminalSynchronizedOutputController({
+    screen,
+    timeoutMs: 40,
+    maxHoldMs: 180,
+    onTimeout: () => {
+      timeouts += 1;
+    },
+  });
+  try {
+    // Open mode 2026 and stream active chunks every 20 ms for 80 ms (> timeoutMs=40, < maxHoldMs=180).
+    const open = "\x1b[?2026h\x1b[2J\x1b[Hchunk-1";
+    sync.beforeWrite(open, true);
+    screen.write(open);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false);
+    assertEquals(sync.snapshot !== undefined, true);
+
+    for (let step = 2; step <= 5; step += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const chunk = `\r\nchunk-${step}`;
+      sync.beforeWrite(chunk, true);
+      screen.write(chunk);
+      assertEquals(sync.afterWrite(screen.inspect(), true), false);
+      assertEquals(sync.snapshot !== undefined, true);
+    }
+    assertEquals(timeouts, 0);
+
+    // Closing mode 2026 releases cleanly with zero timeouts.
+    const close = "\r\nfinal\x1b[?2026l";
+    sync.beforeWrite(close, true);
+    screen.write(close);
+    assertEquals(sync.afterWrite(screen.inspect(), true), true);
+    assertEquals(sync.snapshot, undefined);
+    assertEquals(timeouts, 0);
+
+    // A stalled open block with no incoming chunks still releases after timeoutMs inactivity.
+    const stall = "\x1b[?2026hstalled";
+    sync.beforeWrite(stall, true);
+    screen.write(stall);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false);
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    assertEquals(timeouts, 1);
+    assertEquals(sync.snapshot, undefined);
+
+    // Reset and verify maxHoldMs ceiling releases even when chunks stream continuously without ?2026l.
+    sync.reset();
+    screen.write("\x1b[?2026l\x1b[2J\x1b[Hfresh");
+    const floodOpen = "\x1b[?2026hflood-0";
+    sync.beforeWrite(floodOpen, true);
+    screen.write(floodOpen);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false);
+    let released = false;
+    for (let step = 1; step <= 14; step += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const chunk = `-${step}`;
+      sync.beforeWrite(chunk, true);
+      screen.write(chunk);
+      if (sync.afterWrite(screen.inspect(), true)) {
+        released = true;
+        break;
+      }
+    }
+    assertEquals(released, true);
+    assertEquals(sync.snapshot, undefined);
+  } finally {
+    sync.dispose();
+  }
 });
