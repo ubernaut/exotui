@@ -19,6 +19,8 @@ export interface TerminalScrollbackControllerOptions {
   offset?: number;
   query?: string;
   selection?: TerminalScrollbackSelection;
+  /** Snap back to live bottom automatically whenever the screen or viewport resizes. */
+  snapToLiveOnResize?: boolean;
 }
 
 /** Serializable terminal scrollback/copy-mode inspection. */
@@ -52,6 +54,7 @@ export interface TerminalScrollbackViewportInspection {
 /** Renderer-neutral scrollback and copy-mode controller for terminal screen models. */
 export class TerminalScrollbackController {
   readonly screen: TerminalScreenController;
+  readonly #snapToLiveOnResize: boolean;
   #viewportRows: number;
   #mode: TerminalScrollbackMode;
   #offset: number;
@@ -59,25 +62,34 @@ export class TerminalScrollbackController {
   #matches: number[] = [];
   #activeMatch = -1;
   #selection?: TerminalScrollbackSelection;
+  #lastEvictedRows: number;
+  #lastClearedCount: number;
+  #lastScreenColumns: number;
+  #lastScreenRows: number;
 
   constructor(options: TerminalScrollbackControllerOptions) {
     this.screen = options.screen;
+    this.#snapToLiveOnResize = options.snapToLiveOnResize ?? false;
     this.#viewportRows = normalizePositiveInteger(options.viewportRows, this.screen.rows);
     this.#mode = options.mode ?? "live";
     this.#offset = Math.max(0, Math.floor(options.offset ?? this.#maxOffset()));
     this.#query = normalizeQuery(options.query);
     this.#selection = normalizeSelection(options.selection, this.#rowCount());
+    this.#lastEvictedRows = this.screen.scrollbackEvictedRows;
+    this.#lastClearedCount = this.screen.scrollbackClearedCount;
+    this.#lastScreenColumns = this.screen.columns;
+    this.#lastScreenRows = this.screen.rows;
     this.#refreshSearch();
     this.#clampOffset();
   }
 
   get mode(): TerminalScrollbackMode {
-    this.#enforceLiveWhileAlternate();
+    this.#syncScreen();
     return this.#mode;
   }
 
   get offset(): number {
-    this.#enforceLiveWhileAlternate();
+    this.#syncScreen();
     return this.#mode === "live" ? this.#maxOffset() : this.#offset;
   }
 
@@ -85,46 +97,90 @@ export class TerminalScrollbackController {
     // The alternate screen has no scrollback of its own, and the main buffer's
     // history belongs to a different screen. Full-screen apps (tmux, vim, less)
     // own their viewport, so copy mode stays disabled while they are attached.
-    if (this.#enforceLiveWhileAlternate()) return;
+    if (this.#syncScreen()) return;
     if (this.#mode === "copy") return;
     this.#mode = "copy";
     this.#offset = this.#maxOffset();
   }
 
   /**
-   * Snaps back to live mode whenever the alternate screen is active so a copy
-   * mode entered before a full-screen app started cannot survive into it and
-   * paint stale main-buffer history over the app.
+   * Reconciles copy-mode state with screen transitions:
+   * - Alternate screen forces live mode so main-buffer history cannot paint
+   *   over a full-screen app.
+   * - Explicit scrollback clears (`CSI 3 J` / reset) or resizes (when
+   *   `snapToLiveOnResize` is enabled) snap back to the live bottom instead of
+   *   stranding the viewport at a stale or clamped offset.
+   * - Front-of-ring evictions shift `#offset` and `#selection` by `-delta` so
+   *   the rows currently being read stay anchored while new output prints.
    */
-  #enforceLiveWhileAlternate(): boolean {
-    if (!this.screen.alternate) return false;
-    if (this.#mode !== "live") {
-      this.#mode = "live";
-      this.#offset = this.#maxOffset();
+  #syncScreen(): boolean {
+    const evicted = this.screen.scrollbackEvictedRows;
+    const cleared = this.screen.scrollbackClearedCount;
+    const screenColumns = this.screen.columns;
+    const screenRows = this.screen.rows;
+    const evictedDelta = evicted - this.#lastEvictedRows;
+    const clearedChanged = cleared !== this.#lastClearedCount;
+    const screenResized = screenColumns !== this.#lastScreenColumns || screenRows !== this.#lastScreenRows;
+    this.#lastEvictedRows = evicted;
+    this.#lastClearedCount = cleared;
+    this.#lastScreenColumns = screenColumns;
+    this.#lastScreenRows = screenRows;
+
+    if (this.screen.alternate) {
+      if (this.#mode !== "live") {
+        this.#mode = "live";
+        this.#offset = this.#maxOffset();
+      }
+      this.#selection = undefined;
+      return true;
     }
-    this.#selection = undefined;
-    return true;
+
+    if (this.#mode === "copy") {
+      if (clearedChanged || (this.#snapToLiveOnResize && screenResized)) {
+        this.#mode = "live";
+        this.#selection = undefined;
+        this.#offset = this.#maxOffset();
+      } else if (evictedDelta > 0) {
+        this.#offset = Math.max(0, this.#offset - evictedDelta);
+        if (this.#selection) {
+          this.#selection = {
+            anchor: Math.max(0, this.#selection.anchor - evictedDelta),
+            focus: Math.max(0, this.#selection.focus - evictedDelta),
+          };
+        }
+      }
+    }
+    return false;
   }
 
   exitCopyMode(): void {
+    this.#syncScreen();
     this.#mode = "live";
     this.#selection = undefined;
     this.#clampOffset();
   }
 
   toggleCopyMode(): TerminalScrollbackMode {
+    this.#syncScreen();
     if (this.#mode === "copy") this.exitCopyMode();
     else this.enterCopyMode();
     return this.#mode;
   }
 
   setViewportRows(rows: number): void {
-    this.#viewportRows = normalizePositiveInteger(rows, this.#viewportRows);
+    const next = normalizePositiveInteger(rows, this.#viewportRows);
+    const changed = next !== this.#viewportRows;
+    this.#viewportRows = next;
+    this.#syncScreen();
+    if (changed && this.#snapToLiveOnResize && this.#mode === "copy") {
+      this.exitCopyMode();
+      return;
+    }
     this.#clampOffset();
   }
 
   scrollLines(delta: number): number {
-    if (this.#enforceLiveWhileAlternate()) return this.offset;
+    if (this.#syncScreen()) return this.offset;
     if (this.#mode !== "copy") this.enterCopyMode();
     this.#offset = clamp(this.#offset + Math.trunc(delta), 0, this.#maxOffset());
     return this.#offset;
@@ -135,18 +191,21 @@ export class TerminalScrollbackController {
   }
 
   toTop(): number {
+    if (this.#syncScreen()) return this.offset;
     if (this.#mode !== "copy") this.enterCopyMode();
     this.#offset = 0;
     return this.#offset;
   }
 
   toBottom(): number {
+    if (this.#syncScreen()) return this.offset;
     if (this.#mode !== "copy") this.enterCopyMode();
     this.#offset = this.#maxOffset();
     return this.#offset;
   }
 
   search(query: string | undefined): number[] {
+    this.#syncScreen();
     this.#query = normalizeQuery(query);
     this.#refreshSearch();
     if (this.#matches.length > 0) {
@@ -158,6 +217,7 @@ export class TerminalScrollbackController {
   }
 
   nextMatch(delta = 1): number | undefined {
+    this.#syncScreen();
     if (this.#matches.length === 0) return undefined;
     this.enterCopyMode();
     this.#activeMatch = (this.#activeMatch + Math.trunc(delta) + this.#matches.length) % this.#matches.length;
@@ -167,6 +227,7 @@ export class TerminalScrollbackController {
   }
 
   setSelection(anchor: number, focus = anchor): TerminalScrollbackSelection | undefined {
+    this.#syncScreen();
     const rowCount = this.#rowCount();
     this.#selection = normalizeSelection({ anchor, focus }, rowCount);
     if (this.#selection) {
@@ -177,6 +238,7 @@ export class TerminalScrollbackController {
   }
 
   selectVisibleRow(row: number, extend = false): TerminalScrollbackSelection | undefined {
+    this.#syncScreen();
     const rowCount = this.#rowCount();
     if (rowCount === 0) return undefined;
     const focus = clamp(this.offset + Math.trunc(row), 0, rowCount - 1);
@@ -185,6 +247,7 @@ export class TerminalScrollbackController {
   }
 
   moveSelection(delta: number, extend = true): TerminalScrollbackSelection | undefined {
+    this.#syncScreen();
     const rowCount = this.#rowCount();
     if (rowCount === 0) return undefined;
     const current = this.#selection?.focus ?? this.offset;
@@ -198,11 +261,13 @@ export class TerminalScrollbackController {
   }
 
   copySelection(): string {
+    this.#syncScreen();
     const rows = this.#rows();
     return selectedRowsText(rows, this.#selection);
   }
 
   inspect(): TerminalScrollbackInspection {
+    this.#syncScreen();
     const rows = this.#rows();
     this.#refreshSearch(rows);
     const viewport = this.#viewportInspection(rows.length);
@@ -223,6 +288,7 @@ export class TerminalScrollbackController {
 
   /** Returns viewport metrics without cloning or converting terminal rows. */
   inspectViewport(): TerminalScrollbackViewportInspection {
+    this.#syncScreen();
     return this.#viewportInspection(this.#rowCount());
   }
 

@@ -403,6 +403,7 @@ async function runExomuxClientSession(
     },
     diagnostics,
     persistenceDebounceMs: storage.inspect().durable ? 120 : 0,
+    resizeDebounceMs: 120,
     initialPreferences: exomuxConfigToPreferences(config),
     themeLibrary,
     onPreferencesChanged: (preferences) => configWriter.writePreferences(preferences),

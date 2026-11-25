@@ -1489,3 +1489,81 @@ Deno.test("TerminalScreenController clamps vertical relative cursor moves to DEC
   screen.write("\x1b[?6h\x1b[3;5r");
   assertEquals(screen.cursor, { column: 0, row: 2 });
 });
+
+Deno.test("TerminalScrollbackController anchors copy mode and selection across ring-buffer evictions", () => {
+  const screen = new TerminalScreenController({ columns: 16, rows: 3, scrollbackLimit: 10 });
+  for (let line = 1; line <= 18; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}line-${String(line).padStart(2, "0")}`);
+  }
+  // 18 lines total: 5 evicted, 10 in scrollback (line-06..line-15), 3 live (line-16..line-18).
+  assertEquals(screen.scrollbackRows, 10);
+  assertEquals(screen.scrollbackEvictedRows, 5);
+
+  const scrollback = new TerminalScrollbackController({ screen, viewportRows: 3 });
+  scrollback.scrollLines(-5);
+  assertEquals(scrollback.mode, "copy");
+  assertEquals(scrollback.offset, 5);
+  assertEquals(scrollback.inspect().visibleRows, ["line-11", "line-12", "line-13"]);
+
+  scrollback.setSelection(5, 6);
+  assertEquals(scrollback.copySelection(), "line-11\nline-12");
+
+  // Streaming 3 more lines evicts line-06..line-08 from the front of the ring;
+  // copy mode must shift its offset and selection to stay on the exact same lines.
+  screen.write("\r\nline-19\r\nline-20\r\nline-21");
+  assertEquals(screen.scrollbackEvictedRows, 8);
+  assertEquals(scrollback.mode, "copy");
+  assertEquals(scrollback.offset, 2);
+  assertEquals(scrollback.inspect().visibleRows, ["line-11", "line-12", "line-13"]);
+  assertEquals(scrollback.copySelection(), "line-11\nline-12");
+
+  // Relative scroll after eviction moves from the anchored position, not the stale index.
+  assertEquals(scrollback.scrollLines(-1), 1);
+  assertEquals(scrollback.inspect().visibleRows, ["line-10", "line-11", "line-12"]);
+
+  // Once the viewed rows age completely off the ring, offset clamps cleanly at 0 without jumping to live.
+  for (let line = 22; line <= 35; line += 1) screen.write(`\r\nline-${line}`);
+  assertEquals(scrollback.mode, "copy");
+  assertEquals(scrollback.offset, 0);
+  assertEquals(scrollback.inspect().visibleRows, ["line-23", "line-24", "line-25"]);
+});
+
+Deno.test("TerminalScrollbackController snaps to live on CSI 3 J clear and optional resize", () => {
+  const screen = new TerminalScreenController({ columns: 16, rows: 3, scrollbackLimit: 20 });
+  for (let line = 1; line <= 12; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}row-${line}`);
+  }
+  const scrollback = new TerminalScrollbackController({
+    screen,
+    viewportRows: 3,
+    snapToLiveOnResize: true,
+  });
+
+  // No-op viewport updates preserve copy mode.
+  scrollback.scrollLines(-4);
+  assertEquals(scrollback.mode, "copy");
+  scrollback.setViewportRows(3);
+  assertEquals(scrollback.mode, "copy");
+
+  // Changing viewport height snaps back to live bottom.
+  scrollback.setViewportRows(4);
+  assertEquals(scrollback.mode, "live");
+
+  // Changing screen width snaps back to live bottom as well.
+  scrollback.scrollLines(-3);
+  assertEquals(scrollback.mode, "copy");
+  screen.resize(24, 3);
+  assertEquals(scrollback.mode, "live");
+  assertEquals(scrollback.offset, scrollback.inspectViewport().maxOffset);
+
+  // Explicit scrollback wipe (`CSI 3 J`, e.g. agy redraw on resize) followed by
+  // fresh history snaps to live instead of clamping offset to row 0.
+  scrollback.scrollLines(-3);
+  assertEquals(scrollback.mode, "copy");
+  screen.write("\x1b[2J\x1b[3J\x1b[H");
+  for (let line = 1; line <= 10; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}replayed-${line}`);
+  }
+  assertEquals(scrollback.mode, "live");
+  assertEquals(scrollback.inspect().visibleRows, ["replayed-7", "replayed-8", "replayed-9", "replayed-10"]);
+});

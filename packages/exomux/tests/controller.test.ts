@@ -1353,3 +1353,54 @@ Deno.test("Exomux skips truncation warning and resize wiggle when daemon restore
     await controller.dispose();
   }
 });
+
+Deno.test("Exomux snaps copy mode to live on window resize and trailing-debounces rapid resize storms", async () => {
+  const host = new FakeExomuxHost();
+  const session = host.seed("agy-resize", "agy");
+  let now = 1_000;
+  const client = host.client();
+  const controller = await createExomuxController({ client, now: () => now, resizeDebounceMs: 40 });
+  try {
+    const runtime = controller.runtime(session.id)!;
+    for (let line = 1; line <= 60; line += 1) host.emit(session.id, `${line > 1 ? "\r\n" : ""}line-${line}`);
+    const projection = controller.windowHost.project(BOUNDS);
+    const projectSize = (columns: number, rows: number) => ({
+      ...projection,
+      windows: projection.windows.map((window) =>
+        window.id === exomuxWindowId(session.id)
+          ? { ...window, active: true, clientRect: { ...window.clientRect, width: columns, height: rows } }
+          : { ...window, active: false }
+      ),
+    });
+
+    // Enter copy mode, then resize — must snap straight to live.
+    runtime.scrollback.scrollLines(-10);
+    assertEquals(runtime.scrollback.mode, "copy");
+    client.resizes.splice(0);
+
+    // First resize fires immediately (0ms latency for single/discrete resizes).
+    controller.syncTerminalGeometry(projectSize(90, 26));
+    assertEquals(runtime.scrollback.mode, "live");
+    await Promise.resolve();
+    assertEquals(client.resizes, [{ sessionId: session.id, columns: 90, rows: 26 }]);
+
+    // Rapid follow-ups within resizeDebounceMs coalesce to one trailing resize.
+    now += 10;
+    controller.syncTerminalGeometry(projectSize(92, 26));
+    now += 10;
+    controller.syncTerminalGeometry(projectSize(94, 26));
+    now += 10;
+    controller.syncTerminalGeometry(projectSize(96, 26));
+    await Promise.resolve();
+    assertEquals(client.resizes.length, 1, "rapid follow-up resizes wait for the trailing settle timer");
+
+    now += 60;
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assertEquals(client.resizes, [
+      { sessionId: session.id, columns: 90, rows: 26 },
+      { sessionId: session.id, columns: 96, rows: 26 },
+    ]);
+  } finally {
+    await controller.dispose();
+  }
+});

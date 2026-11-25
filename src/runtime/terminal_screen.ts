@@ -223,6 +223,8 @@ export class TerminalScreenController {
   #state: TerminalScreenState;
   #mainState?: TerminalScreenState;
   #scrollback: TerminalScreenCell[][] = [];
+  #scrollbackEvictedRows = 0;
+  #scrollbackClearedCount = 0;
   #style: Omit<TerminalScreenCell, "char"> = {};
   /** Main and alternate screens each keep their own DECSC/SCOSC slot. */
   #savedCursor: { main?: SavedCursorState; alternate?: SavedCursorState } = {};
@@ -378,6 +380,16 @@ export class TerminalScreenController {
     return this.#scrollback.length;
   }
 
+  /** Cumulative count of oldest scrollback rows evicted to honor `scrollbackLimit`. */
+  get scrollbackEvictedRows(): number {
+    return this.#scrollbackEvictedRows;
+  }
+
+  /** Cumulative count of explicit scrollback history clears (`CSI 3 J` or full reset). */
+  get scrollbackClearedCount(): number {
+    return this.#scrollbackClearedCount;
+  }
+
   get scrollbackLimit(): number {
     return this.#scrollbackLimit;
   }
@@ -386,9 +398,9 @@ export class TerminalScreenController {
   setScrollbackLimit(limit: number): void {
     this.#scrollbackLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : this.#scrollbackLimit));
     if (this.#scrollback.length > this.#scrollbackLimit) {
-      for (const row of this.#scrollback.splice(0, this.#scrollback.length - this.#scrollbackLimit)) {
-        this.#releaseGlyphRow(row);
-      }
+      const removed = this.#scrollback.splice(0, this.#scrollback.length - this.#scrollbackLimit);
+      for (const row of removed) this.#releaseGlyphRow(row);
+      this.#scrollbackEvictedRows += removed.length;
     }
   }
 
@@ -549,7 +561,10 @@ export class TerminalScreenController {
       for (let row = 0; row < push; row += 1) {
         if (this.#scrollbackLimit > 0) {
           this.#scrollback.push(state.cells[row]!);
-          if (this.#scrollback.length > this.#scrollbackLimit) this.#scrollback.shift();
+          if (this.#scrollback.length > this.#scrollbackLimit) {
+            this.#releaseGlyphRow(this.#scrollback.shift()!);
+            this.#scrollbackEvictedRows += 1;
+          }
         }
       }
       const cells = new Array<TerminalScreenCell[]>(rows);
@@ -689,7 +704,9 @@ export class TerminalScreenController {
 
     const nextScrollback = visibleStart > 0 ? reflowed.slice(0, visibleStart) : [];
     if (nextScrollback.length > this.#scrollbackLimit) {
-      nextScrollback.splice(0, nextScrollback.length - this.#scrollbackLimit);
+      const trimmed = nextScrollback.length - this.#scrollbackLimit;
+      nextScrollback.splice(0, trimmed);
+      this.#scrollbackEvictedRows += trimmed;
     }
     this.#scrollback = nextScrollback;
 
@@ -2086,6 +2103,7 @@ export class TerminalScreenController {
       if (mode === 3) {
         for (const row of this.#scrollback) this.#releaseGlyphRow(row);
         this.#scrollback = [];
+        this.#scrollbackClearedCount += 1;
       }
       return;
     }
@@ -2275,9 +2293,12 @@ export class TerminalScreenController {
       // Inline TUIs scroll transcript rows above a fixed composer/footer.
       // Like tmux/Ghostty, retain rows leaving the top of the main screen even
       // when the scrolling region stops above the last physical row.
-      if (top === 0 && !this.alternate) {
+      if (top === 0 && !this.alternate && this.#scrollbackLimit > 0) {
         this.#scrollback.push(shifted);
-        if (this.#scrollback.length > this.#scrollbackLimit) this.#releaseGlyphRow(this.#scrollback.shift()!);
+        if (this.#scrollback.length > this.#scrollbackLimit) {
+          this.#releaseGlyphRow(this.#scrollback.shift()!);
+          this.#scrollbackEvictedRows += 1;
+        }
       } else {
         this.#releaseGlyphRow(shifted);
       }
@@ -2328,6 +2349,7 @@ export class TerminalScreenController {
   #reset(): void {
     this.#mainState = undefined;
     this.#scrollback = [];
+    this.#scrollbackClearedCount += 1;
     this.#style = {};
     this.#savedCursor = {};
     this.#title = undefined;

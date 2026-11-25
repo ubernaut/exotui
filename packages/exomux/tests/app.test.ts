@@ -6323,9 +6323,9 @@ Deno.test("Exomux returns a scrolled-back terminal to its prompt when the user t
     assertEquals(runtime.scrollback.mode, "live");
     assertEquals(client.inputs.at(-1)?.data, "a");
 
-    // A chord the desktop keeps for itself types nothing, so it leaves the view alone.
+    // A non-resizing chord the desktop keeps for itself types nothing, so it leaves the view alone.
     runtime.scrollback.scrollLines(-6);
-    await harness.pilot.press("up", { meta: true, shift: true });
+    await harness.pilot.press("up", { ctrl: true, meta: true, shift: true });
     await mounted.whenIdle();
     assertEquals(runtime.scrollback.mode, "copy");
   } finally {
@@ -6560,6 +6560,96 @@ Deno.test("Exomux renders child DECSCUSR bar, underline, and block cursor shapes
     await harness.pilot.settle();
     assertEquals(stripAnsi(rawCursorCell()), "X");
     assert(rawCursorCell().includes(`48;2;${accent[0]};${accent[1]};${accent[2]}`));
+  } finally {
+    harness.destroy();
+    await controller.dispose();
+  }
+});
+
+Deno.test("Exomux anchors copy-mode backscroll during streaming output and snaps to bottom with one final PTY resize on border drag", async () => {
+  const initial = session("agy-scroll-resize", "agy", 0);
+  const client = new FakeExomuxClient([initial]);
+  const controller = await createExomuxController({ client, initialSessions: [initial] });
+  const mount: ExomuxAppMountRef = {};
+  const { tuiOptions: _tuiOptions, ...headlessOptions } = createExomuxTerminalOptions(controller, mount);
+  const harness = await createTestTerminalApp({ ...headlessOptions, size: { columns: 110, rows: 32 } });
+  try {
+    const mounted = mount.current;
+    assert(mounted);
+    await mounted.whenIdle();
+    controller.windowHost.execute({ kind: "close", id: EXOMUX_SESSIONS_WINDOW_ID }, mounted.bodyRect.peek());
+    controller.windowHost.execute(
+      { kind: "set-placement", id: exomuxWindowId(initial.id), placement: "floating" },
+      mounted.bodyRect.peek(),
+    );
+    controller.windowHost.execute({ kind: "focus", id: exomuxWindowId(initial.id) }, mounted.bodyRect.peek());
+    await harness.pilot.settle();
+
+    const runtime = controller.runtime(initial.id)!;
+    // Use a compact scrollback limit so streaming pushes past eviction quickly.
+    runtime.screen.setScrollbackLimit(40);
+    let seq = 1;
+    const emitLines = (from: number, to: number) => {
+      const chunk = Array.from({ length: to - from + 1 }, (_, i) => `msg-${String(from + i).padStart(4, "0")}`)
+        .join("\r\n");
+      client.emitOutput({ sessionId: initial.id, sequence: seq++, data: `${seq > 2 ? "\r\n" : ""}${chunk}` });
+    };
+    emitLines(1, 80);
+    await harness.pilot.settle();
+
+    const floating = () =>
+      mounted.windowProjection.peek().floatingWindows.find((window) => window.id === exomuxWindowId(initial.id))!;
+    const beforeWindow = floating();
+
+    // Scroll up into backscroll while output continues streaming past scrollbackLimit.
+    for (let notch = 0; notch < 12; notch += 1) {
+      await harness.pilot.scroll(-1, beforeWindow.clientRect.column + 2, beforeWindow.clientRect.row + 2);
+    }
+    await harness.pilot.settle();
+    assertEquals(runtime.scrollback.mode, "copy");
+    const anchoredTopRow = runtime.scrollback.inspect().visibleRows[0];
+    assert(anchoredTopRow && anchoredTopRow.startsWith("msg-"));
+
+    // Stream 15 more lines (all evicting from the front of the 40-row scrollback ring):
+    // the visible viewport must stay pinned to the exact same row without scrolling around.
+    emitLines(81, 95);
+    await harness.pilot.settle();
+    assertEquals(runtime.scrollback.mode, "copy");
+    assertEquals(runtime.scrollback.inspect().visibleRows[0], anchoredTopRow);
+
+    // Drag the bottom-right corner across several intermediate cells:
+    // 1. Copy mode snaps immediately back to live bottom (and clears copy-mode status).
+    // 2. Intermediate drag steps do NOT flood the PTY with SIGWINCH resizes.
+    // 3. Releasing sends exactly one final PTY resize at the settled size.
+    client.resizes.splice(0);
+    const startX = beforeWindow.rect.column + beforeWindow.rect.width - 1;
+    const startY = beforeWindow.rect.row + beforeWindow.rect.height - 1;
+    await harness.app.mouse.dispatch(createTestMousePress({ x: startX, y: startY }));
+    for (let step = 1; step <= 6; step += 1) {
+      await harness.app.mouse.dispatch(
+        createTestMousePress({ x: startX - step, y: startY - (step % 2), drag: true }),
+      );
+    }
+    await mounted.whenIdle();
+    assertEquals(runtime.scrollback.mode, "live", "resizing a scrolled window snaps straight to live bottom");
+    assert(
+      !controller.status.peek().startsWith("Copy mode · "),
+      "snapping on resize clears stale copy-mode status text",
+    );
+    assertEquals(client.resizes.length, 0, "mid-drag steps must not fire intermediate PTY resize storms");
+
+    await harness.app.mouse.dispatch(
+      createTestMousePress({ x: startX - 6, y: startY - 2, release: true, button: undefined }),
+    );
+    await mounted.whenIdle();
+    const afterWindow = floating();
+    assertEquals(client.resizes, [
+      {
+        sessionId: initial.id,
+        columns: afterWindow.clientRect.width,
+        rows: afterWindow.clientRect.height,
+      },
+    ]);
   } finally {
     harness.destroy();
     await controller.dispose();

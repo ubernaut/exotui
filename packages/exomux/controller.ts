@@ -720,6 +720,8 @@ export interface ExomuxControllerOptions {
   readonly defaultCwd?: string;
   readonly now?: () => number;
   readonly persistenceDebounceMs?: number;
+  /** Trailing coalesce delay (ms) for rapid follow-up PTY resizes after the first fires. Defaults to `0`. */
+  readonly resizeDebounceMs?: number;
   /** Durable preferences to seed theme, background, and settings from the config file. */
   readonly initialPreferences?: ExomuxPreferences;
   /** Called whenever a durable preference changes, for config-file persistence. */
@@ -953,6 +955,10 @@ export class ExomuxController {
   readonly #warningTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #pendingResizes = new Map<string, { columns: number; rows: number; repaint?: boolean }>();
   readonly #resizeFlights = new Map<string, Promise<void>>();
+  readonly #resizeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #lastResizeAt = new Map<string, number>();
+  readonly #now: () => number;
+  readonly #resizeDebounceMs: number;
   #focusedGeometryWindow: string | undefined;
   readonly #killFlights = new Map<string, Promise<boolean>>();
   readonly #defaultCommand: string;
@@ -1051,6 +1057,11 @@ export class ExomuxController {
 
   constructor(options: ExomuxControllerOptions) {
     this.client = options.client;
+    this.#now = options.now ?? (() => Date.now());
+    this.#resizeDebounceMs = Math.max(
+      0,
+      Math.floor(Number.isFinite(options.resizeDebounceMs) ? options.resizeDebounceMs! : 0),
+    );
     this.#initialPreferences = options.initialPreferences;
     this.#onPreferencesChanged = options.onPreferencesChanged;
     this.#onRenameSession = options.onRenameSession;
@@ -3607,21 +3618,41 @@ export class ExomuxController {
   }
 
   /** Reconcile local layout changes and reclaim the focused PTY after another viewer resized it. */
-  syncTerminalGeometry(projection: WorkbenchWindowHostProjection, focusIn = false): void {
+  syncTerminalGeometry(
+    projection: WorkbenchWindowHostProjection,
+    focusIn = false,
+    deferPtyResize = false,
+  ): void {
     if (this.#disposed) return;
     const focused = projection.windows.find((window) => window.active)?.id;
     const focusChanged = focused !== this.#focusedGeometryWindow;
-    this.#focusedGeometryWindow = focused;
+    if (!deferPtyResize) this.#focusedGeometryWindow = focused;
     for (const window of projection.windows) {
       const sessionId = exomuxSessionIdFromWindow(window.id);
       const runtime = sessionId ? this.#runtimes.get(sessionId) : undefined;
       if (!runtime || window.clientRect.width <= 0 || window.clientRect.height <= 0) continue;
       const columns = clampDimension(window.clientRect.width, runtime.requestedColumns, EXOMUX_MAX_COLUMNS);
       const rows = clampDimension(window.clientRect.height, runtime.requestedRows, EXOMUX_MAX_ROWS);
+      const sizeChanged = columns !== runtime.requestedColumns || rows !== runtime.requestedRows;
+      const wasCopyMode = runtime.scrollback.mode === "copy";
       runtime.scrollback.setViewportRows(rows);
-      const host = runtime.summary.peek();
-      if (columns === runtime.requestedColumns && rows === runtime.requestedRows) {
-        if (window.id === focused && (focusIn || focusChanged)) this.#claimTerminalSize(runtime);
+      if (sizeChanged && runtime.scrollback.mode === "copy") {
+        runtime.scrollback.exitCopyMode();
+      }
+      if (wasCopyMode && runtime.scrollback.mode !== "copy") {
+        if (this.status.peek().startsWith("Copy mode · ") && this.activeRuntime() === runtime) {
+          this.status.value = `Live terminal · ${runtime.summary.peek().title}`;
+        }
+        runtime.renderRevision.value += 1;
+      }
+      if (!sizeChanged) {
+        if (!deferPtyResize && window.id === focused && (focusIn || focusChanged)) this.#claimTerminalSize(runtime);
+        continue;
+      }
+      if (deferPtyResize) {
+        // Hold PTY resize until the pointer releases a border or separator drag
+        // so inline TUIs (like agy) do not clear and re-dump scrollback on every cell.
+        runtime.renderRevision.value += 1;
         continue;
       }
       // The PTY has one size and every attached client shares it. This window
@@ -3630,6 +3661,7 @@ export class ExomuxController {
       // the user is working in. A passive client whose layout shifts must not
       // take the size from whoever is typing: that left the typing client
       // drawing a program laid out for one size into a screen of another.
+      const host = runtime.summary.peek();
       const held = runtime.sizeClaimed && host.columns === runtime.requestedColumns &&
         host.rows === runtime.requestedRows;
       runtime.requestedColumns = columns;
@@ -3710,6 +3742,8 @@ export class ExomuxController {
       if (listedIds.has(sessionId)) continue;
       runtime.attachGeneration += 1;
       this.#lifecycleTails.delete(sessionId);
+      this.#clearResizeTimer(sessionId);
+      this.#lastResizeAt.delete(sessionId);
       disposeTerminalRuntime(runtime);
     }
     this.#runtimes.clear();
@@ -3960,6 +3994,7 @@ export class ExomuxController {
       runtime.attachGeneration += 1;
       runtime.syncOutput.reset();
       this.#pendingResizes.delete(runtime.sessionId);
+      this.#clearResizeTimer(runtime.sessionId);
       try {
         result = await this.client.detach(runtime.sessionId);
       } catch {
@@ -4043,8 +4078,21 @@ export class ExomuxController {
     if (normalized.columns !== runtime.screen.columns || normalized.rows !== runtime.screen.rows) {
       runtime.syncOutput.reset();
       runtime.selection.clear();
+      const wasCopyMode = runtime.scrollback.mode === "copy";
       runtime.screen.resize(normalized.columns, normalized.rows);
+      runtime.scrollback.exitCopyMode();
+      if (wasCopyMode && this.status.peek().startsWith("Copy mode · ") && this.activeRuntime() === runtime) {
+        this.status.value = `Live terminal · ${runtime.summary.peek().title}`;
+      }
       runtime.renderRevision.value += 1;
+    }
+  }
+
+  #clearResizeTimer(sessionId: string): void {
+    const timer = this.#resizeTimers.get(sessionId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.#resizeTimers.delete(sessionId);
     }
   }
 
@@ -4053,8 +4101,30 @@ export class ExomuxController {
     // Coalescing keeps only the newest geometry, but a pending repaint request
     // must survive being overwritten by a later plain resize.
     const previous = this.#pendingResizes.get(runtime.sessionId);
-    this.#pendingResizes.set(runtime.sessionId, { columns, rows, repaint: repaint || (previous?.repaint ?? false) });
+    const nextRepaint = repaint || (previous?.repaint ?? false);
+    this.#pendingResizes.set(runtime.sessionId, { columns, rows, repaint: nextRepaint });
     if (this.#resizeFlights.has(runtime.sessionId)) return;
+    if (this.#resizeDebounceMs > 0 && !nextRepaint) {
+      const lastResizeAt = this.#lastResizeAt.get(runtime.sessionId);
+      const elapsed = lastResizeAt === undefined ? this.#resizeDebounceMs : this.#now() - lastResizeAt;
+      if (elapsed < this.#resizeDebounceMs) {
+        this.#clearResizeTimer(runtime.sessionId);
+        const timer = setTimeout(() => {
+          if (this.#resizeTimers.get(runtime.sessionId) === timer) {
+            this.#resizeTimers.delete(runtime.sessionId);
+          }
+          if (this.#disposed || this.#resizeFlights.has(runtime.sessionId)) return;
+          if (this.#pendingResizes.has(runtime.sessionId)) this.#startTerminalResizeFlight(runtime);
+        }, this.#resizeDebounceMs);
+        this.#resizeTimers.set(runtime.sessionId, timer);
+        return;
+      }
+    }
+    this.#clearResizeTimer(runtime.sessionId);
+    this.#startTerminalResizeFlight(runtime);
+  }
+
+  #startTerminalResizeFlight(runtime: ExomuxTerminalRuntime): void {
     const flight = this.#drainTerminalResize(runtime);
     this.#resizeFlights.set(runtime.sessionId, flight);
     const settle = () => {
@@ -4075,6 +4145,7 @@ export class ExomuxController {
         this.#runtimes.get(runtime.sessionId) !== runtime || !runtime.attached.peek() ||
         !runtime.summary.peek().running
       ) return;
+      this.#lastResizeAt.set(runtime.sessionId, this.#now());
       try {
         if (next.repaint) {
           // The wiggle size must actually differ or the pty raises no SIGWINCH.
@@ -4085,6 +4156,7 @@ export class ExomuxController {
       } catch {
         // A later geometry observation may enqueue a fresh, recoverable resize.
       }
+      if (this.#resizeDebounceMs > 0) return;
     }
   }
 
@@ -4269,6 +4341,9 @@ export class ExomuxController {
     this.helpVisible.value = false;
     this.pendingKillSessionId.value = undefined;
     this.#pendingResizes.clear();
+    for (const timer of this.#resizeTimers.values()) clearTimeout(timer);
+    this.#resizeTimers.clear();
+    this.#lastResizeAt.clear();
     for (const timer of this.#warningTimers.values()) clearTimeout(timer);
     this.#warningTimers.clear();
     const detachments = [...this.#runtimes.values()].map((runtime) => this.#detachRuntime(runtime));
@@ -4405,6 +4480,7 @@ function createTerminalRuntime(
   const renderRevision = new Signal(0);
   const syncOutput = new TerminalSynchronizedOutputController({
     screen,
+    timeoutMs: 500,
     onTimeout: () => {
       renderRevision.value += 1;
     },
@@ -4414,7 +4490,7 @@ function createTerminalRuntime(
     screen,
     graphics: relay,
     pendingGraphics,
-    scrollback: new TerminalScrollbackController({ screen, viewportRows: summary.rows }),
+    scrollback: new TerminalScrollbackController({ screen, viewportRows: summary.rows, snapToLiveOnResize: true }),
     selection: new TerminalSelectionController(),
     summary: new Signal(summary),
     attached: new Signal(false),

@@ -1,7 +1,7 @@
 {
   "mod.ts": {
     "modules": 499,
-    "bytes": 5959992,
+    "bytes": 5963357,
     "paths": {
       "mod.ts": 2866,
       "src/api_stability.ts": 21096,
@@ -386,8 +386,8 @@
       "src/runtime/terminal_passthrough.ts": 5374,
       "src/runtime/terminal_queries.ts": 4912,
       "src/runtime/terminal_sanitizer.ts": 5145,
-      "src/runtime/terminal_screen.ts": 117800,
-      "src/runtime/terminal_scrollback.ts": 11772,
+      "src/runtime/terminal_screen.ts": 118628,
+      "src/runtime/terminal_scrollback.ts": 14309,
       "src/runtime/terminal_selection.ts": 5393,
       "src/runtime/terminal_sequences.ts": 6474,
       "src/runtime/terminal_services.ts": 27154,
@@ -1172,7 +1172,7 @@
   },
   "mod.terminal.ts": {
     "modules": 76,
-    "bytes": 844271,
+    "bytes": 847636,
     "paths": {
       "mod.terminal.ts": 1294,
       "src/canvas/canvas.ts": 18707,
@@ -1208,8 +1208,8 @@
       "src/runtime/terminal_links.ts": 7380,
       "src/runtime/terminal_modes.ts": 7633,
       "src/runtime/terminal_palette.ts": 12924,
-      "src/runtime/terminal_screen.ts": 117800,
-      "src/runtime/terminal_scrollback.ts": 11772,
+      "src/runtime/terminal_screen.ts": 118628,
+      "src/runtime/terminal_scrollback.ts": 14309,
       "src/runtime/terminal_selection.ts": 5393,
       "src/runtime/terminal_sequences.ts": 6474,
       "src/runtime/terminal_services.ts": 27154,
@@ -1338,7 +1338,7 @@
   },
   "mod.web.ts": {
     "modules": 441,
-    "bytes": 5696379,
+    "bytes": 5699744,
     "paths": {
       "mod.web.ts": 4489,
       "src/api_stability.ts": 21096,
@@ -1677,8 +1677,8 @@
       "src/runtime/terminal_links.ts": 7380,
       "src/runtime/terminal_modes.ts": 7633,
       "src/runtime/terminal_palette.ts": 12924,
-      "src/runtime/terminal_screen.ts": 117800,
-      "src/runtime/terminal_scrollback.ts": 11772,
+      "src/runtime/terminal_screen.ts": 118628,
+      "src/runtime/terminal_scrollback.ts": 14309,
       "src/runtime/terminal_selection.ts": 5393,
       "src/runtime/terminal_sequences.ts": 6474,
       "src/runtime/terminal_services.ts": 27154,
