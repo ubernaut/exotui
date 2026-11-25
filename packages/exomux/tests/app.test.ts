@@ -6619,18 +6619,31 @@ Deno.test("Exomux anchors copy-mode backscroll during streaming output and snaps
 
     // Drag the bottom-right corner across several intermediate cells:
     // 1. Copy mode snaps immediately back to live bottom (and clears copy-mode status).
-    // 2. Intermediate drag steps do NOT flood the PTY with SIGWINCH resizes.
+    // 2. Intermediate drag steps do NOT recurse through windowProjection/renderRevision
+    //    or flood the PTY with SIGWINCH resizes, even when child output arrives mid-drag.
     // 3. Releasing sends exactly one final PTY resize at the settled size.
     client.resizes.splice(0);
+    // Allow Computed async dependency tracking on windowProjection to settle so
+    // runtime.renderRevision is actively wired as a dependency (matching live sessions).
+    await new Promise((resolve) => setTimeout(resolve, 25));
     const startX = beforeWindow.rect.column + beforeWindow.rect.width - 1;
     const startY = beforeWindow.rect.row + beforeWindow.rect.height - 1;
-    await harness.app.mouse.dispatch(createTestMousePress({ x: startX, y: startY }));
+    const revBeforeDrag = runtime.renderRevision.peek();
+    assertEquals((await harness.app.mouse.dispatch(createTestMousePress({ x: startX, y: startY }))).handled, true);
     for (let step = 1; step <= 6; step += 1) {
-      await harness.app.mouse.dispatch(
-        createTestMousePress({ x: startX - step, y: startY - (step % 2), drag: true }),
+      const dragResult = await harness.app.mouse.dispatch(
+        createTestMousePress({ x: startX + step, y: startY + (step % 2), drag: true }),
       );
+      assertEquals(dragResult.handled, true, "border drag must not throw SignalRecursiveUpdateError");
     }
+    // Live child output arriving mid-drag bumps renderRevision -> windowProjection ->
+    // scheduleGeometry -> syncTerminalGeometry(..., true) and must never recurse.
+    emitLines(96, 97);
     await mounted.whenIdle();
+    assert(
+      runtime.renderRevision.peek() - revBeforeDrag < 10,
+      `expected no recursive renderRevision loop during drag (delta=${runtime.renderRevision.peek() - revBeforeDrag})`,
+    );
     assertEquals(runtime.scrollback.mode, "live", "resizing a scrolled window snaps straight to live bottom");
     assert(
       !controller.status.peek().startsWith("Copy mode · "),
@@ -6638,11 +6651,15 @@ Deno.test("Exomux anchors copy-mode backscroll during streaming output and snaps
     );
     assertEquals(client.resizes.length, 0, "mid-drag steps must not fire intermediate PTY resize storms");
 
-    await harness.app.mouse.dispatch(
-      createTestMousePress({ x: startX - 6, y: startY - 2, release: true, button: undefined }),
+    assertEquals(
+      (await harness.app.mouse.dispatch(
+        createTestMousePress({ x: startX + 6, y: startY + 2, release: true, button: undefined }),
+      )).handled,
+      true,
     );
     await mounted.whenIdle();
     const afterWindow = floating();
+    assert(afterWindow.clientRect.width > beforeWindow.clientRect.width, "drag actually enlarged the window");
     assertEquals(client.resizes, [
       {
         sessionId: initial.id,

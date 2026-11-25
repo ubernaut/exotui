@@ -959,6 +959,7 @@ export class ExomuxController {
   readonly #lastResizeAt = new Map<string, number>();
   readonly #now: () => number;
   readonly #resizeDebounceMs: number;
+  #syncingTerminalGeometry = false;
   #focusedGeometryWindow: string | undefined;
   readonly #killFlights = new Map<string, Promise<boolean>>();
   readonly #defaultCommand: string;
@@ -3623,51 +3624,58 @@ export class ExomuxController {
     focusIn = false,
     deferPtyResize = false,
   ): void {
-    if (this.#disposed) return;
-    const focused = projection.windows.find((window) => window.active)?.id;
-    const focusChanged = focused !== this.#focusedGeometryWindow;
-    if (!deferPtyResize) this.#focusedGeometryWindow = focused;
-    for (const window of projection.windows) {
-      const sessionId = exomuxSessionIdFromWindow(window.id);
-      const runtime = sessionId ? this.#runtimes.get(sessionId) : undefined;
-      if (!runtime || window.clientRect.width <= 0 || window.clientRect.height <= 0) continue;
-      const columns = clampDimension(window.clientRect.width, runtime.requestedColumns, EXOMUX_MAX_COLUMNS);
-      const rows = clampDimension(window.clientRect.height, runtime.requestedRows, EXOMUX_MAX_ROWS);
-      const sizeChanged = columns !== runtime.requestedColumns || rows !== runtime.requestedRows;
-      const wasCopyMode = runtime.scrollback.mode === "copy";
-      runtime.scrollback.setViewportRows(rows);
-      if (sizeChanged && runtime.scrollback.mode === "copy") {
-        runtime.scrollback.exitCopyMode();
-      }
-      if (wasCopyMode && runtime.scrollback.mode !== "copy") {
-        if (this.status.peek().startsWith("Copy mode · ") && this.activeRuntime() === runtime) {
+    if (this.#disposed || this.#syncingTerminalGeometry) return;
+    this.#syncingTerminalGeometry = true;
+    try {
+      const focused = projection.windows.find((window) => window.active)?.id;
+      const focusChanged = focused !== this.#focusedGeometryWindow;
+      if (!deferPtyResize) this.#focusedGeometryWindow = focused;
+      for (const window of projection.windows) {
+        const sessionId = exomuxSessionIdFromWindow(window.id);
+        const runtime = sessionId ? this.#runtimes.get(sessionId) : undefined;
+        if (!runtime || window.clientRect.width <= 0 || window.clientRect.height <= 0) continue;
+        const columns = clampDimension(window.clientRect.width, runtime.requestedColumns, EXOMUX_MAX_COLUMNS);
+        const rows = clampDimension(window.clientRect.height, runtime.requestedRows, EXOMUX_MAX_ROWS);
+        const sizeChanged = columns !== runtime.requestedColumns || rows !== runtime.requestedRows;
+        const wasCopyMode = runtime.scrollback.mode === "copy";
+        runtime.scrollback.setViewportRows(rows);
+        if (sizeChanged && runtime.scrollback.mode === "copy") {
+          runtime.scrollback.exitCopyMode();
+        }
+        const exitedCopyMode = wasCopyMode && runtime.scrollback.mode !== "copy";
+        if (exitedCopyMode && this.status.peek().startsWith("Copy mode · ") && this.activeRuntime() === runtime) {
           this.status.value = `Live terminal · ${runtime.summary.peek().title}`;
         }
+        if (!sizeChanged) {
+          if (exitedCopyMode) runtime.renderRevision.value += 1;
+          if (!deferPtyResize && window.id === focused && (focusIn || focusChanged)) this.#claimTerminalSize(runtime);
+          continue;
+        }
+        if (deferPtyResize) {
+          // Hold PTY resize until the pointer releases a border or separator drag
+          // so inline TUIs (like agy) do not clear and re-dump scrollback on every cell.
+          // Never bump renderRevision unconditionally here: windowProjection depends
+          // on renderRevision and subscribes back to syncTerminalGeometry, so mutating
+          // it while sizeChanged stays true triggers SignalRecursiveUpdateError.
+          if (exitedCopyMode) runtime.renderRevision.value += 1;
+          continue;
+        }
+        // The PTY has one size and every attached client shares it. This window
+        // changing shape may only resize the PTY when this client already held
+        // it — the PTY was the size this window last asked for — or is the one
+        // the user is working in. A passive client whose layout shifts must not
+        // take the size from whoever is typing: that left the typing client
+        // drawing a program laid out for one size into a screen of another.
+        const host = runtime.summary.peek();
+        const held = runtime.sizeClaimed && host.columns === runtime.requestedColumns &&
+          host.rows === runtime.requestedRows;
+        runtime.requestedColumns = columns;
+        runtime.requestedRows = rows;
         runtime.renderRevision.value += 1;
+        if (held || window.id === focused) this.#claimTerminalSize(runtime);
       }
-      if (!sizeChanged) {
-        if (!deferPtyResize && window.id === focused && (focusIn || focusChanged)) this.#claimTerminalSize(runtime);
-        continue;
-      }
-      if (deferPtyResize) {
-        // Hold PTY resize until the pointer releases a border or separator drag
-        // so inline TUIs (like agy) do not clear and re-dump scrollback on every cell.
-        runtime.renderRevision.value += 1;
-        continue;
-      }
-      // The PTY has one size and every attached client shares it. This window
-      // changing shape may only resize the PTY when this client already held
-      // it — the PTY was the size this window last asked for — or is the one
-      // the user is working in. A passive client whose layout shifts must not
-      // take the size from whoever is typing: that left the typing client
-      // drawing a program laid out for one size into a screen of another.
-      const host = runtime.summary.peek();
-      const held = runtime.sizeClaimed && host.columns === runtime.requestedColumns &&
-        host.rows === runtime.requestedRows;
-      runtime.requestedColumns = columns;
-      runtime.requestedRows = rows;
-      runtime.renderRevision.value += 1;
-      if (held || window.id === focused) this.#claimTerminalSize(runtime);
+    } finally {
+      this.#syncingTerminalGeometry = false;
     }
   }
 

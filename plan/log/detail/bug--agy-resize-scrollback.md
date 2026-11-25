@@ -78,3 +78,28 @@ output is printing out.
   - `deno task e2e` (`pass`, `10/10` commands, `6/6` artifacts)
   - `deno task exomux:test` (`603 passed, 0 failed`)
 - Reinstalled `/home/cos/.local/bin/exomux` via `./install-exomux.sh`.
+
+## 2026-11-25 — Fix `SignalRecursiveUpdateError` crash during interactive window resize drag
+
+### Prompt
+
+User reported: "I just resized a window and exomux crashed".
+
+### Root cause
+
+In `ExomuxController.syncTerminalGeometry()` (`packages/exomux/controller.ts`), the `if (deferPtyResize)` branch bumped
+`runtime.renderRevision.value += 1` without updating `runtime.requestedColumns`/`requestedRows`. Because
+`windowProjection` (`packages/exomux/app.ts`) reads `runtime.renderRevision.value` inside `windowTitleAdornments` and
+subscribes `scheduleGeometry -> syncTerminalGeometry(..., isInteractiveWindowResize())`, dragging any window border or
+split separator past its current size re-entered `syncTerminalGeometry` 32 times synchronously and threw
+`SignalRecursiveUpdateError`. Any mid-drag output frame or non-caught `windowProjection` propagation threw it directly
+as an uncaught error and crashed Exomux.
+
+### Fix & verification
+
+- Removed the unconditional `runtime.renderRevision.value += 1` from `if (deferPtyResize)` (the drag itself already
+  dirties `windowProjection` and schedules a repaint; only an actual copy-mode exit bumps `renderRevision` once) and
+  added a `#syncingTerminalGeometry` re-entrancy guard in `syncTerminalGeometry()`.
+- Strengthened the mounted drag-resize regression test in `packages/exomux/tests/app.test.ts` to wait for
+  `windowProjection` dependency tracking, drag to a genuinely larger rect, emit child output mid-drag, assert
+  `dragResult.handled === true`, and verify no `renderRevision` recursion occurs.
