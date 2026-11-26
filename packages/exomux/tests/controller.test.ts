@@ -1422,7 +1422,7 @@ Deno.test("Exomux skips truncated resize wiggle on populated main-screen session
   }
 });
 
-Deno.test("Exomux snaps copy mode to live on window resize and trailing-debounces rapid resize storms", async () => {
+Deno.test("Exomux keeps the middle backscroll line centered on window resize and trailing-debounces rapid resize storms", async () => {
   const host = new FakeExomuxHost();
   const session = host.seed("agy-resize", "agy");
   let now = 1_000;
@@ -1441,33 +1441,35 @@ Deno.test("Exomux snaps copy mode to live on window resize and trailing-debounce
       ),
     });
 
-    // Enter copy mode, then resize — must snap straight to live.
-    runtime.scrollback.scrollLines(-10);
+    // Enter copy mode and remember the middle visible line before resize.
+    runtime.scrollback.scrollLines(-20);
     assertEquals(runtime.scrollback.mode, "copy");
+    const beforeRows = runtime.scrollback.inspect().visibleRows;
+    const middleLine = beforeRows[Math.floor(beforeRows.length / 2)]!;
     client.resizes.splice(0);
 
-    // First resize fires immediately (0ms latency for single/discrete resizes).
+    // Rapid outer resize events coalesce via pure trailing debounce into ONE final PTY resize
+    // while keeping the middle line centered on screen (no forced snap to bottom!).
     controller.syncTerminalGeometry(projectSize(90, 26));
-    assertEquals(runtime.scrollback.mode, "live");
+    now += 10;
+    controller.syncTerminalGeometry(projectSize(92, 28));
+    now += 10;
+    controller.syncTerminalGeometry(projectSize(94, 30));
+    now += 10;
+    controller.syncTerminalGeometry(projectSize(96, 30));
     await Promise.resolve();
-    assertEquals(client.resizes, [{ sessionId: session.id, columns: 90, rows: 26 }]);
-
-    // Rapid follow-ups within resizeDebounceMs coalesce to one trailing resize.
-    now += 10;
-    controller.syncTerminalGeometry(projectSize(92, 26));
-    now += 10;
-    controller.syncTerminalGeometry(projectSize(94, 26));
-    now += 10;
-    controller.syncTerminalGeometry(projectSize(96, 26));
-    await Promise.resolve();
-    assertEquals(client.resizes.length, 1, "rapid follow-up resizes wait for the trailing settle timer");
+    assertEquals(client.resizes.length, 0, "pure trailing debounce waits for rapid outer resizes to settle");
+    assertEquals(runtime.scrollback.mode, "copy", "resizing keeps copy mode instead of snapping to bottom");
+    const afterRows = runtime.scrollback.inspect().visibleRows;
+    assertEquals(
+      afterRows[Math.floor(afterRows.length / 2)],
+      middleLine,
+      "middle backscroll line stays centered across viewport resize",
+    );
 
     now += 60;
     await new Promise((resolve) => setTimeout(resolve, 70));
-    assertEquals(client.resizes, [
-      { sessionId: session.id, columns: 90, rows: 26 },
-      { sessionId: session.id, columns: 96, rows: 26 },
-    ]);
+    assertEquals(client.resizes, [{ sessionId: session.id, columns: 96, rows: 30 }]);
   } finally {
     await controller.dispose();
   }

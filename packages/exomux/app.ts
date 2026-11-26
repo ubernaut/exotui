@@ -6132,18 +6132,16 @@ function paintTerminal(
   backdrop?: ExomuxBackdrop,
 ): void {
   const scrollback = runtime.scrollback.inspectViewport();
-  const syncSnapshot = !runtime.selection.active && scrollback.mode === "live"
-    ? runtime.syncOutput.snapshot
-    : undefined;
+  const syncSnapshot = !runtime.selection.active ? runtime.syncOutput.snapshot : undefined;
   const inspection = syncSnapshot ? syncSnapshot.inspection : runtime.screen.inspect();
   const rows = runtime.selection.active
     ? runtime.selection.rows
-    : scrollback.mode === "copy"
-    ? runtime.screen.cellRowsRange(scrollback.offset, scrollback.viewportRows)
     : syncSnapshot
     ? syncSnapshot.cells
+    : scrollback.mode === "copy"
+    ? runtime.screen.cellRowsRange(scrollback.offset, scrollback.viewportRows)
     : runtime.screen.cellRows();
-  if (!syncSnapshot && !runtime.selection.active && scrollback.mode === "live") {
+  if (!syncSnapshot && !runtime.selection.active) {
     runtime.syncOutput.recordStableFrame(rows, inspection);
   }
   const cursorActive = !runtime.selection.active && scrollback.mode === "live" && active && runtime.attached.peek() &&

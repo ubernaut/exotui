@@ -226,6 +226,8 @@ export class TerminalScreenController {
   #scrollbackHead = 0;
   #scrollbackEvictedRows = 0;
   #scrollbackClearedCount = 0;
+  #reflowGeneration = 0;
+  #lastReflowRowMap: readonly number[] = [];
   #style: Omit<TerminalScreenCell, "char"> = {};
   #styleEmpty = true;
   /** Main and alternate screens each keep their own DECSC/SCOSC slot. */
@@ -390,6 +392,28 @@ export class TerminalScreenController {
   /** Cumulative count of explicit scrollback history clears (`CSI 3 J` or full reset). */
   get scrollbackClearedCount(): number {
     return this.#scrollbackClearedCount;
+  }
+
+  /** Whether DEC synchronized output (`CSI ? 2026 h`) is currently open on this screen. */
+  get synchronizedOutput(): boolean {
+    return this.#privateModes.has(2026);
+  }
+
+  /** Monotonic counter incremented whenever main-screen width reflow remaps row indices. */
+  get reflowGeneration(): number {
+    return this.#reflowGeneration;
+  }
+
+  /**
+   * Maps a combined `[...scrollback, ...live]` row index from just before the
+   * latest width reflow to its post-reflow row index, or `undefined` if out of
+   * range or evicted from scrollback.
+   */
+  mapRowFromLastReflow(previousRow: number): number | undefined {
+    const index = Math.floor(previousRow);
+    if (!Number.isInteger(index) || index < 0 || index >= this.#lastReflowRowMap.length) return undefined;
+    const mapped = this.#lastReflowRowMap[index]!;
+    return mapped >= 0 ? mapped : undefined;
   }
 
   get scrollbackLimit(): number {
@@ -729,6 +753,7 @@ export class TerminalScreenController {
     }
 
     const reflowed: TerminalScreenCell[][] = [];
+    const rowMap = new Array<number>(allRows.length).fill(-1);
     let mappedCursor: TerminalScreenCursor = { row: 0, column: 0 };
     let mappedSaved: TerminalScreenCursor | undefined = savedCursor ? { row: 0, column: 0 } : undefined;
 
@@ -784,8 +809,14 @@ export class TerminalScreenController {
         }
       }
 
-      const packed = packLogicalLine(lineItems, columns, cursorOffset, savedOffset, reflowed.length);
+      const reflowBase = reflowed.length;
+      const packed = packLogicalLine(lineItems, columns, cursorOffset, savedOffset, reflowBase);
       for (const packedRow of packed.rows) reflowed.push(packedRow);
+      const oldSpan = endRow - startRow + 1;
+      const newSpan = packed.rows.length;
+      for (let oldRow = startRow; oldRow <= endRow; oldRow += 1) {
+        rowMap[oldRow] = reflowBase + Math.min(newSpan - 1, Math.floor(((oldRow - startRow) * newSpan) / oldSpan));
+      }
       if (packed.cursor) mappedCursor = packed.cursor;
       if (packed.saved) mappedSaved = packed.saved;
 
@@ -800,11 +831,22 @@ export class TerminalScreenController {
     }
 
     const nextScrollback = visibleStart > 0 ? reflowed.slice(0, visibleStart) : [];
+    let trimmed = 0;
     if (nextScrollback.length > this.#scrollbackLimit) {
-      const trimmed = nextScrollback.length - this.#scrollbackLimit;
+      trimmed = nextScrollback.length - this.#scrollbackLimit;
       nextScrollback.splice(0, trimmed);
       this.#scrollbackEvictedRows += trimmed;
     }
+    const maxCombinedRow = Math.max(0, nextScrollback.length + rows - 1);
+    for (let oldRow = activeEndRow + 1; oldRow < allRows.length; oldRow += 1) {
+      rowMap[oldRow] = Math.min(visibleStart + rows - 1, total + (oldRow - activeEndRow - 1));
+    }
+    for (let oldRow = 0; oldRow < rowMap.length; oldRow += 1) {
+      const mapped = rowMap[oldRow]!;
+      rowMap[oldRow] = mapped >= trimmed ? Math.min(maxCombinedRow, mapped - trimmed) : -1;
+    }
+    this.#lastReflowRowMap = rowMap;
+    this.#reflowGeneration += 1;
     this.#scrollback = nextScrollback;
     this.#scrollbackHead = 0;
 
@@ -2366,6 +2408,7 @@ export class TerminalScreenController {
       // ED 3 additionally drops saved lines, matching xterm.
       if (mode === 3) {
         this.#clearScrollback();
+        this.#lastReflowRowMap = [];
         this.#scrollbackClearedCount += 1;
       }
       return;
@@ -2613,6 +2656,7 @@ export class TerminalScreenController {
     this.#mainState = undefined;
     this.#scrollback = [];
     this.#scrollbackHead = 0;
+    this.#lastReflowRowMap = [];
     this.#scrollbackClearedCount += 1;
     this.#style = {};
     this.#styleEmpty = true;
@@ -3183,6 +3227,12 @@ export interface TerminalSynchronizedOutputControllerOptions {
   readonly maxHoldMs?: number;
   /** Invoked when the safety timeout releases a held snapshot so the renderer repaints. */
   readonly onTimeout?: () => void;
+  /**
+   * Optional custom row-capture callback used when snapping the pre-sync
+   * viewport (for example, to freeze copy-mode rows rather than live rows while
+   * a child re-emits its transcript inside mode 2026). Defaults to `screen.cellRows()`.
+   */
+  readonly captureRows?: () => readonly (readonly TerminalScreenCell[])[];
 }
 
 /**
@@ -3197,6 +3247,7 @@ export class TerminalSynchronizedOutputController {
   readonly #timeoutMs: number;
   readonly #maxHoldMs: number;
   readonly #onTimeout?: () => void;
+  readonly #captureRows?: () => readonly (readonly TerminalScreenCell[])[];
   #snapshot?: TerminalSynchronizedOutputSnapshot;
   #timer?: ReturnType<typeof setTimeout>;
   #holdDeadline = 0;
@@ -3209,6 +3260,7 @@ export class TerminalSynchronizedOutputController {
     this.#timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? 150));
     this.#maxHoldMs = Math.max(this.#timeoutMs, Math.floor(options.maxHoldMs ?? this.#timeoutMs));
     this.#onTimeout = options.onTimeout;
+    this.#captureRows = options.captureRows;
   }
 
   /** Held pre-sync frame while mode 2026 is open, or undefined when painting live. */
@@ -3222,7 +3274,8 @@ export class TerminalSynchronizedOutputController {
     if (!live || this.#snapshot || this.#timedOut || !chunkMayLeaveSynchronizedOutputOpen(data)) return;
     const beforeInspection = this.#screen.inspect();
     if (!beforeInspection.privateModes.includes(2026)) {
-      this.#pendingPreSnapshot = { cells: this.#screen.cellRows(), inspection: beforeInspection };
+      const cells = this.#captureRows ? this.#captureRows() : this.#screen.cellRows();
+      this.#pendingPreSnapshot = { cells, inspection: beforeInspection };
     }
   }
 
@@ -3267,6 +3320,22 @@ export class TerminalSynchronizedOutputController {
     }
   }
 
+  /**
+   * Freezes an explicit fallback frame while DEC mode 2026 is already open (for
+   * example, when a resize lands mid-sync and invalidates the prior snapshot
+   * geometry), keeping the remainder of the open burst hidden until `?2026l`.
+   */
+  holdFrame(cells: readonly (readonly TerminalScreenCell[])[], inspection: TerminalScreenInspection): void {
+    if (!inspection.privateModes.includes(2026)) {
+      this.recordStableFrame(cells, inspection);
+      return;
+    }
+    this.#timedOut = false;
+    this.#snapshot = { cells, inspection };
+    this.#holdDeadline = performance.now() + this.#maxHoldMs;
+    this.#armTimer(this.#timeoutMs);
+  }
+
   /** Clears any held frame, timer, and cached stable base (on resize, clear, detach, or exit). */
   reset(): void {
     this.#clearSnapshot();
@@ -3307,11 +3376,17 @@ function chunkMayLeaveSynchronizedOutputOpen(data: string | Uint8Array): boolean
     while (cursor >= 4) {
       const index = data.lastIndexOf("2026", cursor - 4);
       if (index < 0) return false;
-      for (let pos = index + 4; pos < data.length; pos += 1) {
-        const code = data.charCodeAt(pos);
-        if (code === 0x68) return true;
-        if (code === 0x6c) return false;
-        if (code >= 0x40 && code <= 0x7e) break;
+      // Only match DEC private mode 2026 (`?2026...` or `;2026...`), never plain
+      // text dates like `2026-11-25 live` whose later `l` would falsely mask an
+      // actual `\x1b[?2026h` earlier in the same chunk.
+      const prev = index > 0 ? data.charCodeAt(index - 1) : 0;
+      if (prev === 0x3f || prev === 0x3b) {
+        for (let pos = index + 4; pos < data.length; pos += 1) {
+          const code = data.charCodeAt(pos);
+          if (code === 0x68) return true;
+          if (code === 0x6c) return false;
+          if ((code < 0x30 || code > 0x39) && code !== 0x3b) break;
+        }
       }
       cursor = index;
     }
@@ -3322,11 +3397,14 @@ function chunkMayLeaveSynchronizedOutputOpen(data: string | Uint8Array): boolean
       data[index] === 0x32 && data[index + 1] === 0x30 &&
       data[index + 2] === 0x32 && data[index + 3] === 0x36
     ) {
-      for (let pos = index + 4; pos < data.length; pos += 1) {
-        const byte = data[pos]!;
-        if (byte === 0x68) return true;
-        if (byte === 0x6c) return false;
-        if (byte >= 0x40 && byte <= 0x7e) break;
+      const prev = index > 0 ? data[index - 1]! : 0;
+      if (prev === 0x3f || prev === 0x3b) {
+        for (let pos = index + 4; pos < data.length; pos += 1) {
+          const byte = data[pos]!;
+          if (byte === 0x68) return true;
+          if (byte === 0x6c) return false;
+          if ((byte < 0x30 || byte > 0x39) && byte !== 0x3b) break;
+        }
       }
     }
   }

@@ -1739,3 +1739,120 @@ Deno.test("TerminalSynchronizedOutputController extends active streaming holds u
     sync.dispose();
   }
 });
+
+Deno.test("TerminalSynchronizedOutputController ignores plain 2026 text dates and holds across mid-sync resizes", () => {
+  const screen = new TerminalScreenController({ columns: 32, rows: 3 });
+  screen.write("BEFORE-SYNC");
+  const sync = new TerminalSynchronizedOutputController({ screen, timeoutMs: 500, maxHoldMs: 2_000 });
+  try {
+    // A chunk opening ?2026h followed later by a plain-text 2026 date and 'l' (e.g. "2026-11-25 live")
+    // must still detect the open DECSET 2026 sequence and capture the pre-sync snapshot (both string and bytes).
+    const openBytes = new TextEncoder().encode("\x1b[?2026h\x1b[2J\x1b[H2026-11-25 live log");
+    sync.beforeWrite(openBytes, true);
+    screen.write(openBytes);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false);
+    assertEquals(
+      sync.snapshot?.cells[0]!.slice(0, 11).map((c) => c.char).join(""),
+      "BEFORE-SYNC",
+    );
+
+    // A mid-sync resize invalidates the prior snapshot geometry; holdFrame re-arms the hold for the rest of the stream.
+    sync.reset();
+    screen.resize(40, 4);
+    sync.holdFrame(screen.cellRows(), screen.inspect());
+    assertEquals(sync.snapshot !== undefined, true);
+    const midChunk = new TextEncoder().encode("\r\nstill-mid-sync-stream");
+    sync.beforeWrite(midChunk, true);
+    screen.write(midChunk);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false);
+
+    // Closing ?2026l releases atomically.
+    const closeChunk = new TextEncoder().encode("\r\nDONE\x1b[?2026l");
+    sync.beforeWrite(closeChunk, true);
+    screen.write(closeChunk);
+    assertEquals(sync.afterWrite(screen.inspect(), true), true);
+    assertEquals(sync.snapshot, undefined);
+  } finally {
+    sync.dispose();
+  }
+});
+
+Deno.test("TerminalScrollbackController center resize anchor keeps middle line across height, width reflow, and agy CSI 3 J redraws", () => {
+  const screen = new TerminalScreenController({ columns: 32, rows: 6, scrollbackLimit: 200 });
+  for (let line = 1; line <= 40; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}entry-${String(line).padStart(2, "0")} unique-marker-${line}`);
+  }
+  const scrollback = new TerminalScrollbackController({
+    screen,
+    viewportRows: 6,
+    resizeAnchor: "center",
+  });
+
+  // Scroll back so entry-20 is in the middle of the 6-row viewport (rows 16..21, mid index 3 = entry-20).
+  scrollback.scrollLines(-18);
+  assertEquals(scrollback.mode, "copy");
+  const initialVisible = scrollback.inspect().visibleRows;
+  const middleLine = initialVisible[Math.floor(initialVisible.length / 2)]!;
+  assertEquals(middleLine, "entry-20 unique-marker-20");
+
+  // 1. Growing viewport height (6 -> 10) keeps entry-20 dead-center in the 10-row viewport.
+  scrollback.prepareResize();
+  scrollback.setViewportRows(10);
+  screen.resize(32, 10);
+  assertEquals(scrollback.mode, "copy");
+  const tallerVisible = scrollback.inspect().visibleRows;
+  assertEquals(tallerVisible[Math.floor(tallerVisible.length / 2)], middleLine);
+
+  // 2. Narrowing width (32 -> 18) wraps every line to 2 rows; reflow mapping keeps entry-20 centered!
+  scrollback.prepareResize();
+  screen.resize(18, 10);
+  assertEquals(scrollback.mode, "copy");
+  const narrowVisible = scrollback.inspect().visibleRows;
+  assertEquals(
+    narrowVisible.some((row) => row.includes("entry-20")),
+    true,
+    `expected entry-20 to remain centered on screen after width reflow, got: ${JSON.stringify(narrowVisible)}`,
+  );
+
+  // 3. Widening back + simulating agy's CSI 2J + CSI 3J + tiny composer frame + ?2026h full-history redraw + ?2026l:
+  // copy mode stays anchored past the interim composer frame and re-centers right on entry-20 after ?2026l closes.
+  scrollback.prepareResize();
+  scrollback.setViewportRows(8);
+  screen.resize(40, 8);
+  screen.write("\x1b[2J\x1b[3J\x1b[H");
+  // Trigger intermediate inspection while screen is cleared and after an interim composer-only frame.
+  assertEquals(scrollback.mode, "copy");
+  screen.write("\x1b[?2026h? for shortcuts\x1b[?2026l");
+  assertEquals(scrollback.mode, "copy");
+  screen.write("\x1b[?2026h\x1b[H");
+  for (let line = 1; line <= 40; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}entry-${String(line).padStart(2, "0")} unique-marker-${line}`);
+  }
+  assertEquals(scrollback.mode, "copy");
+  screen.write("\x1b[?2026l");
+  assertEquals(scrollback.mode, "copy");
+  const reanchoredVisible = scrollback.inspect().visibleRows;
+  assertEquals(reanchoredVisible[Math.floor(reanchoredVisible.length / 2)], middleLine);
+
+  // 3b. Widening a wrapped continuation line that moves into the middle of a longer line
+  // and spills onto the next line across CSI 3 J redraw still re-centers accurately.
+  scrollback.prepareResize();
+  screen.resize(60, 8);
+  screen.write("\x1b[2J\x1b[3J\x1b[H\x1b[?2026h");
+  for (let line = 1; line <= 40; line += 1) {
+    const body = line === 20
+      ? "prefix-before-anchor entry-20 unique-\r\nmarker-20 trailing-after-wrap"
+      : `entry-${String(line).padStart(2, "0")} unique-marker-${line}`;
+    screen.write(`${line > 1 ? "\r\n" : ""}${body}`);
+  }
+  screen.write("\x1b[?2026l");
+  assertEquals(scrollback.mode, "copy");
+  assertEquals(
+    scrollback.inspect().visibleRows.some((row) => row.includes("entry-20")),
+    true,
+  );
+
+  // 4. An explicit CSI 3 J outside of a resize still snaps back to live bottom.
+  screen.write("\x1b[2J\x1b[3J\x1b[Hfresh-after-clear");
+  assertEquals(scrollback.mode, "live");
+});

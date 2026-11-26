@@ -206,3 +206,47 @@ I resumed on all the agy windows."
   stay frozen even across slow/older daemons or multi-window resizes.
 - Added regression coverage in `packages/exomux/tests/controller.test.ts` and live isolated detach/reattach verification
   against an emulated legacy daemon (`screenSnapshot` stripped) running read-only `agy --conversation aee3f7f9-...`.
+
+## 2026-11-25 — Keep middle backscroll line centered on resize and eliminate remaining resize scroll storms
+
+### Prompt
+
+User asked: "also maybe a resize event shouldn't trigger a full scroll to the bottom. it should try to keep the line in
+the middle of the screen on the screen after a resize. we're still seeing scroll storms when resize events happen"
+
+### Root causes found
+
+1. **Year-2026 false negative in `chunkMayLeaveSynchronizedOutputOpen()` (`src/runtime/terminal_screen.ts`):**
+   - The backward scanner looked for any literal `"2026"` followed by `'h'`/`'l'` before any byte in `0x40..0x7e`.
+   - Because dates like `"2026-11-25 live"` contain only `< 0x40` bytes (`-`, digits, space) before `'l'`, any 64 KiB
+     chunk opening `\x1b[?2026h` that also contained a 2026 date followed by `'l'` falsely returned `false`, skipping
+     pre-sync snapshot capture and painting every subsequent mid-transcript chunk live!
+2. **Leading-edge resize debounce + mid-sync `syncOutput.reset()`:**
+   - Leading-edge `resizeDebounceMs` fired `SIGWINCH` #1 immediately on the first pixel of an outer terminal drag and
+     `SIGWINCH` #2 at the end. When `SIGWINCH` #2's `session-state` arrived while dump #1 still had mode 2026 open,
+     `#setHostSummary()` called `syncOutput.reset()`, clearing `#snapshot` and `#lastStableFrame` so the remaining
+     frames of dump #1 painted live as a full scroll storm.
+3. **Copy-mode resize snap vs middle-line preservation:**
+   - `snapToLiveOnResize: true` snapped scrolled-back windows to the live bottom on resize instead of keeping the middle
+     line on screen.
+
+### Changes implemented (core-first)
+
+1. **`src/runtime/terminal_screen.ts`:**
+   - Fixed `chunkMayLeaveSynchronizedOutputOpen()` to match only DEC private mode 2026 (`?2026...` / `;2026...` with
+     strict digit/semicolon scanning before `h`/`l`).
+   - Added `synchronizedOutput`, `reflowGeneration`, and `mapRowFromLastReflow(previousRow)` on
+     `TerminalScreenController` (recording exact pre-to-post-reflow row mapping inside `#reflowMainState`).
+   - Added `captureRows` option and `holdFrame(cells, inspection)` on `TerminalSynchronizedOutputController` so
+     copy-mode viewports and mid-sync resizes stay cleanly frozen until `?2026l`.
+2. **`src/runtime/terminal_scrollback.ts`:**
+   - Added `TerminalScrollbackResizeAnchor` (`"top" | "center" | "live"`), `resizeAnchor` option, and `prepareResize()`
+     method.
+   - `"center"` keeps the middle visible line centered across viewport height changes, width reflows
+     (`mapRowFromLastReflow`), and resize-triggered `CSI 3 J` full-history redraws (such as `agy`), while non-resize
+     `CSI 3 J` clears and missing anchors still fall back cleanly to `"live"`.
+3. **`packages/exomux/controller.ts`, `packages/exomux/app.ts`, `packages/exomux/main.ts`:**
+   - Switched Exomux terminals to `resizeAnchor: "center"`, wired `prepareResize()` before screen/viewport resizes,
+     switched `resizeDebounceMs` to pure trailing debounce (`180 ms` in `main.ts`), raised `syncOutput` inactivity hold
+     to `3_000 ms` (`maxHoldMs: 15_000 ms`), preserved mid-sync holds via `holdFrame()` on resize, and extended
+     `paintTerminal` sync-frame freezing to copy mode as well.

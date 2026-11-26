@@ -6566,7 +6566,7 @@ Deno.test("Exomux renders child DECSCUSR bar, underline, and block cursor shapes
   }
 });
 
-Deno.test("Exomux anchors copy-mode backscroll during streaming output and snaps to bottom with one final PTY resize on border drag", async () => {
+Deno.test("Exomux anchors copy-mode backscroll during streaming output and keeps middle line centered with one final PTY resize on border drag", async () => {
   const initial = session("agy-scroll-resize", "agy", 0);
   const client = new FakeExomuxClient([initial]);
   const controller = await createExomuxController({ client, initialSessions: [initial] });
@@ -6616,9 +6616,11 @@ Deno.test("Exomux anchors copy-mode backscroll during streaming output and snaps
     await harness.pilot.settle();
     assertEquals(runtime.scrollback.mode, "copy");
     assertEquals(runtime.scrollback.inspect().visibleRows[0], anchoredTopRow);
+    const beforeDragVisible = runtime.scrollback.inspect().visibleRows;
+    const anchoredMiddleRow = beforeDragVisible[Math.floor(beforeDragVisible.length / 2)]!;
 
     // Drag the bottom-right corner across several intermediate cells:
-    // 1. Copy mode snaps immediately back to live bottom (and clears copy-mode status).
+    // 1. Copy mode stays anchored around the middle visible line instead of snapping to bottom.
     // 2. Intermediate drag steps do NOT recurse through windowProjection/renderRevision
     //    or flood the PTY with SIGWINCH resizes, even when child output arrives mid-drag.
     // 3. Releasing sends exactly one final PTY resize at the settled size.
@@ -6644,10 +6646,12 @@ Deno.test("Exomux anchors copy-mode backscroll during streaming output and snaps
       runtime.renderRevision.peek() - revBeforeDrag < 10,
       `expected no recursive renderRevision loop during drag (delta=${runtime.renderRevision.peek() - revBeforeDrag})`,
     );
-    assertEquals(runtime.scrollback.mode, "live", "resizing a scrolled window snaps straight to live bottom");
-    assert(
-      !controller.status.peek().startsWith("Copy mode · "),
-      "snapping on resize clears stale copy-mode status text",
+    assertEquals(runtime.scrollback.mode, "copy", "resizing keeps copy mode anchored around the middle line");
+    const midDragVisible = runtime.scrollback.inspect().visibleRows;
+    assertEquals(
+      midDragVisible.includes(anchoredMiddleRow),
+      true,
+      `expected ${anchoredMiddleRow} to stay on screen during resize drag`,
     );
     assertEquals(client.resizes.length, 0, "mid-drag steps must not fire intermediate PTY resize storms");
 
