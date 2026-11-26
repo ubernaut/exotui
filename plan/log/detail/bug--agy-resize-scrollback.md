@@ -250,3 +250,32 @@ the middle of the screen on the screen after a resize. we're still seeing scroll
      switched `resizeDebounceMs` to pure trailing debounce (`180 ms` in `main.ts`), raised `syncOutput` inactivity hold
      to `3_000 ms` (`maxHoldMs: 15_000 ms`), preserved mid-sync holds via `holdFrame()` on resize, and extended
      `paintTerminal` sync-frame freezing to copy mode as well.
+
+## 2026-11-25 — Coalesce unsynchronized `CSI 3 J` redraw bursts for legacy `agy` sessions without `DECRQM ?2026`
+
+### Prompt
+
+User tested and reported: "scrollback resize lands on the right spot but both still create a scroll storm"
+
+### Root cause
+
+- The user's running Exomux daemon (`startedAt: 2026-11-22T21:27:10Z`) predated `DECRQM ?2026$p` query replies
+  (`df6b49b0`, `2026-11-23T18:02:51Z`).
+- Direct PTY probing of read-only `agy --conversation aee3f7f9-...` with no `DECRQM ?2026$p` reply confirmed that `agy`
+  completely omits `\x1b[?2026h` and `\x1b[?2026l` on resize and streams `\x1b[2J\x1b[3J\x1b[H` + `7.1 MB`
+  (`109 × 64 KiB` frames) completely unsynchronized. Because mode 2026 was never opened,
+  `TerminalSynchronizedOutputController` never froze and painted all 109 intermediate frames live.
+
+### Fix & verification
+
+- Added opt-in `clearBurstQuietMs` on `TerminalSynchronizedOutputControllerOptions` (`src/runtime/terminal_screen.ts`):
+  when `> 0` and a `CSI 3 J` scrollback clear is accompanied or followed (within `2,000 ms`) by `>= 4 KiB` of
+  unsynchronized output without mode 2026, the pre-clear frame stays held until output goes quiet for
+  `clearBurstQuietMs` (capped at `maxHoldMs`), while plain `< 4 KiB` `clear` commands paint at `0 ms` and explicit
+  `?2026h ... ?2026l` blocks still release immediately on `?2026l`.
+- Added `isOutputHeld` callback on `TerminalScrollbackControllerOptions` (`src/runtime/terminal_scrollback.ts`) so
+  pending post-resize `CSI 3 J` center re-anchoring waits until both explicit `?2026h` and implicit clear-burst holds
+  finish before searching retained scrollback.
+- Wired `clearBurstQuietMs: 800` and `isOutputHeld` in `packages/exomux/controller.ts`.
+- Added unit tests in `tests/terminal_screen.test.ts` and verified end-to-end on real unsynchronized `agy` (`NO-DECRQM`)
+  64 KiB streams in both live and deep-scrollback modes.

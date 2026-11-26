@@ -4488,15 +4488,18 @@ function createTerminalRuntime(
       : {}),
   });
   const renderRevision = new Signal(0);
+  const syncOutputRef: { current?: TerminalSynchronizedOutputController } = {};
   const scrollback = new TerminalScrollbackController({
     screen,
     viewportRows: summary.rows,
     resizeAnchor: "center",
+    isOutputHeld: () => syncOutputRef.current?.snapshot !== undefined,
   });
   const syncOutput = new TerminalSynchronizedOutputController({
     screen,
     timeoutMs: 3_000,
     maxHoldMs: 15_000,
+    clearBurstQuietMs: 800,
     captureRows: () => {
       const vp = scrollback.inspectViewport();
       return vp.mode === "copy" ? screen.cellRowsRange(vp.offset, vp.viewportRows) : screen.cellRows();
@@ -4505,6 +4508,7 @@ function createTerminalRuntime(
       renderRevision.value += 1;
     },
   });
+  syncOutputRef.current = syncOutput;
   return {
     sessionId: summary.id,
     screen,

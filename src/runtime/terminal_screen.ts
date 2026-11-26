@@ -3233,49 +3233,82 @@ export interface TerminalSynchronizedOutputControllerOptions {
    * a child re-emits its transcript inside mode 2026). Defaults to `screen.cellRows()`.
    */
   readonly captureRows?: () => readonly (readonly TerminalScreenCell[])[];
+  /**
+   * Optional quiet-settle duration (ms) for coalescing large unsynchronized
+   * redraw bursts immediately following an explicit scrollback clear
+   * (`CSI 3 J`, e.g. inline TUIs started without `DECRQM ?2026`). When > 0
+   * and a multi-kilobyte burst follows `CSI 3 J` without mode 2026, the
+   * pre-clear frame stays held until output settles for this duration (capped
+   * by `maxHoldMs`). Defaults to `0` (disabled).
+   */
+  readonly clearBurstQuietMs?: number;
 }
+
+const CLEAR_BURST_TRIGGER_BYTES = 4_096;
+const CLEAR_BURST_ARM_WINDOW_MS = 2_000;
 
 /**
  * Reusable DEC synchronized output (mode 2026) frame holder for any terminal
  * renderer (`exomux`, `exowebtui`, embedded shells). Freezes the last complete
- * frame across split `?2026h ... ?2026l` chunks so repaint ticks never draw
- * mid-erase or mid-redraw states, bounded by an inactivity timeout and an
- * optional total streaming ceiling.
+ * frame across split `?2026h ... ?2026l` chunks — and optionally across large
+ * unsynchronized `CSI 3 J` history redraw bursts — so repaint ticks never draw
+ * mid-erase or mid-redraw scroll storms, bounded by safety timeouts.
  */
 export class TerminalSynchronizedOutputController {
   readonly #screen: TerminalScreenController;
   readonly #timeoutMs: number;
   readonly #maxHoldMs: number;
+  readonly #clearBurstQuietMs: number;
   readonly #onTimeout?: () => void;
   readonly #captureRows?: () => readonly (readonly TerminalScreenCell[])[];
   #snapshot?: TerminalSynchronizedOutputSnapshot;
   #timer?: ReturnType<typeof setTimeout>;
   #holdDeadline = 0;
   #timedOut = false;
+  #implicitBurst = false;
+  #lastClearedCount: number;
+  #lastWriteBytes = 0;
   #lastStableFrame?: TerminalSynchronizedOutputSnapshot;
   #pendingPreSnapshot?: TerminalSynchronizedOutputSnapshot;
+  #pendingPreClear?: TerminalSynchronizedOutputSnapshot;
+  #recentClear?: { snapshot?: TerminalSynchronizedOutputSnapshot; armedAt: number; bytes: number };
 
   constructor(options: TerminalSynchronizedOutputControllerOptions) {
     this.#screen = options.screen;
     this.#timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? 150));
     this.#maxHoldMs = Math.max(this.#timeoutMs, Math.floor(options.maxHoldMs ?? this.#timeoutMs));
+    this.#clearBurstQuietMs = Math.max(0, Math.floor(options.clearBurstQuietMs ?? 0));
     this.#onTimeout = options.onTimeout;
     this.#captureRows = options.captureRows;
+    this.#lastClearedCount = options.screen.scrollbackClearedCount;
   }
 
-  /** Held pre-sync frame while mode 2026 is open, or undefined when painting live. */
+  /** Held pre-sync frame while mode 2026 or an unsynchronized clear burst is open, or undefined when painting live. */
   get snapshot(): TerminalSynchronizedOutputSnapshot | undefined {
     return this.#snapshot;
   }
 
-  /** Captures a pre-write snapshot only when `data` could leave mode 2026 open. */
+  /** Captures a pre-write snapshot when `data` could leave mode 2026 open or begin a `CSI 3 J` redraw burst. */
   beforeWrite(data: string | Uint8Array, live: boolean): void {
+    this.#lastWriteBytes = typeof data === "string" ? data.length : data.byteLength;
     this.#pendingPreSnapshot = undefined;
-    if (!live || this.#snapshot || this.#timedOut || !chunkMayLeaveSynchronizedOutputOpen(data)) return;
-    const beforeInspection = this.#screen.inspect();
-    if (!beforeInspection.privateModes.includes(2026)) {
-      const cells = this.#captureRows ? this.#captureRows() : this.#screen.cellRows();
-      this.#pendingPreSnapshot = { cells, inspection: beforeInspection };
+    this.#pendingPreClear = undefined;
+    if (!live || this.#snapshot) return;
+    if (!this.#timedOut && chunkMayLeaveSynchronizedOutputOpen(data)) {
+      const beforeInspection = this.#screen.inspect();
+      if (!beforeInspection.privateModes.includes(2026)) {
+        const cells = this.#captureRows ? this.#captureRows() : this.#screen.cellRows();
+        this.#pendingPreSnapshot = { cells, inspection: beforeInspection };
+      }
+    }
+    if (this.#clearBurstQuietMs > 0 && chunkContainsClearScrollback(data)) {
+      if (this.#pendingPreSnapshot) {
+        this.#pendingPreClear = this.#pendingPreSnapshot;
+      } else {
+        const beforeInspection = this.#screen.inspect();
+        const cells = this.#captureRows ? this.#captureRows() : this.#screen.cellRows();
+        this.#pendingPreClear = { cells, inspection: beforeInspection };
+      }
     }
   }
 
@@ -3285,32 +3318,94 @@ export class TerminalSynchronizedOutputController {
    */
   afterWrite(inspection: TerminalScreenInspection, live: boolean): boolean {
     const preSnapshot = this.#pendingPreSnapshot;
+    const preClear = this.#pendingPreClear;
+    const chunkBytes = this.#lastWriteBytes;
     this.#pendingPreSnapshot = undefined;
+    this.#pendingPreClear = undefined;
+    this.#lastWriteBytes = 0;
+    const clearedNow = this.#screen.scrollbackClearedCount;
+    const clearedChanged = clearedNow !== this.#lastClearedCount;
+    this.#lastClearedCount = clearedNow;
     const syncActive = inspection.privateModes.includes(2026);
-    if (!syncActive) {
+    if (syncActive) {
+      this.#implicitBurst = false;
+      this.#recentClear = undefined;
+      if (!live || this.#timedOut) return true;
+      if (this.#snapshot) {
+        if (this.#maxHoldMs > this.#timeoutMs) {
+          const remaining = this.#holdDeadline - performance.now();
+          if (remaining <= 0) {
+            this.#timedOut = true;
+            this.#clearSnapshot();
+            return true;
+          }
+          this.#armTimer(Math.min(this.#timeoutMs, remaining), true);
+        }
+        return false;
+      }
+      const hold = preSnapshot ?? this.#lastStableFrame;
+      if (!hold) return true;
+      this.#snapshot = hold;
+      this.#holdDeadline = performance.now() + this.#maxHoldMs;
+      this.#armTimer(this.#timeoutMs, true);
+      return false;
+    }
+
+    if (!live) {
+      this.#timedOut = false;
+      this.#implicitBurst = false;
+      this.#recentClear = undefined;
+      this.#clearSnapshot();
+      return true;
+    }
+
+    if (this.#implicitBurst && this.#snapshot) {
+      const remaining = this.#holdDeadline - performance.now();
+      if (remaining <= 0) {
+        this.#implicitBurst = false;
+        this.#recentClear = undefined;
+        this.#clearSnapshot();
+        return true;
+      }
+      this.#armTimer(Math.min(this.#clearBurstQuietMs, remaining), false);
+      return false;
+    }
+
+    if (this.#snapshot) {
       this.#timedOut = false;
       this.#clearSnapshot();
       return true;
     }
-    if (!live || this.#timedOut) return true;
-    if (this.#snapshot) {
-      if (this.#maxHoldMs > this.#timeoutMs) {
-        const remaining = this.#holdDeadline - performance.now();
-        if (remaining <= 0) {
-          this.#timedOut = true;
-          this.#clearSnapshot();
-          return true;
+
+    this.#timedOut = false;
+    if (this.#clearBurstQuietMs > 0) {
+      const now = performance.now();
+      if (clearedChanged) {
+        this.#recentClear = {
+          snapshot: preClear ?? this.#lastStableFrame,
+          armedAt: now,
+          bytes: chunkBytes,
+        };
+      } else if (this.#recentClear) {
+        if (now - this.#recentClear.armedAt <= CLEAR_BURST_ARM_WINDOW_MS) {
+          this.#recentClear.bytes += chunkBytes;
+        } else {
+          this.#recentClear = undefined;
         }
-        this.#armTimer(Math.min(this.#timeoutMs, remaining));
       }
-      return false;
+      if (this.#recentClear && this.#recentClear.bytes >= CLEAR_BURST_TRIGGER_BYTES) {
+        const hold = this.#recentClear.snapshot ?? this.#lastStableFrame;
+        this.#recentClear = undefined;
+        if (hold) {
+          this.#implicitBurst = true;
+          this.#snapshot = hold;
+          this.#holdDeadline = now + this.#maxHoldMs;
+          this.#armTimer(this.#clearBurstQuietMs, false);
+          return false;
+        }
+      }
     }
-    const hold = preSnapshot ?? this.#lastStableFrame;
-    if (!hold) return true;
-    this.#snapshot = hold;
-    this.#holdDeadline = performance.now() + this.#maxHoldMs;
-    this.#armTimer(this.#timeoutMs);
-    return false;
+    return true;
   }
 
   /** Records the last painted live frame for reuse if a sync opener splits across chunks. */
@@ -3331,17 +3426,24 @@ export class TerminalSynchronizedOutputController {
       return;
     }
     this.#timedOut = false;
+    this.#implicitBurst = false;
+    this.#recentClear = undefined;
     this.#snapshot = { cells, inspection };
     this.#holdDeadline = performance.now() + this.#maxHoldMs;
-    this.#armTimer(this.#timeoutMs);
+    this.#armTimer(this.#timeoutMs, true);
   }
 
   /** Clears any held frame, timer, and cached stable base (on resize, clear, detach, or exit). */
   reset(): void {
     this.#clearSnapshot();
     this.#timedOut = false;
+    this.#implicitBurst = false;
+    this.#lastClearedCount = this.#screen.scrollbackClearedCount;
+    this.#lastWriteBytes = 0;
     this.#lastStableFrame = undefined;
     this.#pendingPreSnapshot = undefined;
+    this.#pendingPreClear = undefined;
+    this.#recentClear = undefined;
   }
 
   /** Disposes any active safety timer and releases retained snapshots. */
@@ -3349,12 +3451,13 @@ export class TerminalSynchronizedOutputController {
     this.reset();
   }
 
-  #armTimer(delayMs: number): void {
+  #armTimer(delayMs: number, markTimedOut: boolean): void {
     if (this.#timer !== undefined) clearTimeout(this.#timer);
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       if (!this.#snapshot) return;
-      this.#timedOut = true;
+      if (markTimedOut) this.#timedOut = true;
+      this.#implicitBurst = false;
       this.#snapshot = undefined;
       this.#onTimeout?.();
     }, Math.max(1, Math.floor(delayMs)));
@@ -3368,6 +3471,20 @@ export class TerminalSynchronizedOutputController {
     this.#holdDeadline = 0;
     this.#snapshot = undefined;
   }
+}
+
+function chunkContainsClearScrollback(data: string | Uint8Array): boolean {
+  if (typeof data === "string") {
+    return data.includes("\x1b[3J") || data.includes("\x1b[?3J");
+  }
+  const len = data.length;
+  for (let index = 0; index + 3 < len; index += 1) {
+    if (data[index] !== 0x1b || data[index + 1] !== 0x5b) continue;
+    const next = data[index + 2]!;
+    if (next === 0x33 && data[index + 3] === 0x4a) return true;
+    if (next === 0x3f && index + 4 < len && data[index + 3] === 0x33 && data[index + 4] === 0x4a) return true;
+  }
+  return false;
 }
 
 function chunkMayLeaveSynchronizedOutputOpen(data: string | Uint8Array): boolean {

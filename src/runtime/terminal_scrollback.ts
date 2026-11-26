@@ -32,6 +32,12 @@ export interface TerminalScrollbackControllerOptions {
    * - `"live"` snaps copy mode back to the live bottom on resize (same as `snapToLiveOnResize: true`).
    */
   resizeAnchor?: TerminalScrollbackResizeAnchor;
+  /**
+   * Optional predicate reporting whether output is currently frozen by a
+   * synchronized-output or post-clear burst hold; while `true`, pending
+   * post-resize `CSI 3 J` re-anchoring waits for the burst to settle.
+   */
+  isOutputHeld?: () => boolean;
 }
 
 /** Serializable terminal scrollback/copy-mode inspection. */
@@ -78,6 +84,7 @@ const RESIZE_REANCHOR_WINDOW_MS = 15_000;
 export class TerminalScrollbackController {
   readonly screen: TerminalScreenController;
   readonly #resizeAnchor: TerminalScrollbackResizeAnchor;
+  readonly #isOutputHeld?: () => boolean;
   #viewportRows: number;
   #mode: TerminalScrollbackMode;
   #offset: number;
@@ -95,6 +102,7 @@ export class TerminalScrollbackController {
   constructor(options: TerminalScrollbackControllerOptions) {
     this.screen = options.screen;
     this.#resizeAnchor = options.resizeAnchor ?? (options.snapToLiveOnResize ? "live" : "top");
+    this.#isOutputHeld = options.isOutputHeld;
     this.#viewportRows = normalizePositiveInteger(options.viewportRows, this.screen.rows);
     this.#mode = options.mode ?? "live";
     this.#offset = Math.max(0, Math.floor(options.offset ?? this.#maxOffset()));
@@ -512,7 +520,7 @@ export class TerminalScrollbackController {
   #tryResolvePendingResizeAnchor(): void {
     const anchor = this.#pendingResizeAnchor;
     if (!anchor || !anchor.awaitingReplay) return;
-    if (this.screen.synchronizedOutput) return;
+    if (this.screen.synchronizedOutput || this.#isOutputHeld?.()) return;
     const hasContent = this.screen.scrollbackRows > 0 ||
       this.screen.textRows().some((line) => line.trim().length > 0);
     if (!hasContent) {

@@ -1777,6 +1777,84 @@ Deno.test("TerminalSynchronizedOutputController ignores plain 2026 text dates an
   }
 });
 
+Deno.test("TerminalSynchronizedOutputController coalesces unsynchronized CSI 3 J redraw bursts without delaying plain clear", async () => {
+  const screen = new TerminalScreenController({ columns: 32, rows: 4, scrollbackLimit: 200 });
+  for (let line = 1; line <= 40; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}line-${String(line).padStart(2, "0")}`);
+  }
+  let releasedCount = 0;
+  let syncRef: TerminalSynchronizedOutputController | undefined;
+  const scrollback = new TerminalScrollbackController({
+    screen,
+    viewportRows: 4,
+    resizeAnchor: "center",
+    isOutputHeld: () => syncRef?.snapshot !== undefined,
+  });
+  const sync = new TerminalSynchronizedOutputController({
+    screen,
+    timeoutMs: 200,
+    maxHoldMs: 1_000,
+    clearBurstQuietMs: 50,
+    captureRows: () => {
+      const vp = scrollback.inspectViewport();
+      return vp.mode === "copy" ? screen.cellRowsRange(vp.offset, vp.viewportRows) : screen.cellRows();
+    },
+    onTimeout: () => {
+      releasedCount += 1;
+    },
+  });
+  syncRef = sync;
+  try {
+    // 1. Plain small `clear` (< 4 KiB) paints immediately with 0 ms delay.
+    const smallClear = "\x1b[2J\x1b[3J\x1b[H$ ";
+    sync.beforeWrite(smallClear, true);
+    screen.write(smallClear);
+    assertEquals(sync.afterWrite(screen.inspect(), true), true);
+    assertEquals(sync.snapshot, undefined);
+
+    // Refill history, scroll up to line-20 in the middle, and arm resize anchor.
+    for (let line = 1; line <= 40; line += 1) {
+      screen.write(`${line > 1 ? "\r\n" : ""}entry-${String(line).padStart(2, "0")}`);
+    }
+    scrollback.scrollLines(-20);
+    const beforeMid = scrollback.inspect().visibleRows[2]!;
+    scrollback.prepareResize();
+    screen.resize(40, 4);
+
+    // 2. Unsynchronized CSI 3 J followed by multi-kilobyte streaming chunks (no ?2026h, matching legacy agy):
+    // must freeze on chunk 1, suppress intermediate scroll-storm repaints, and keep copy-mode re-anchor waiting
+    // until the burst finishes settling!
+    const chunk1 = `\x1b[2J\x1b[3J\x1b[H${
+      Array.from({ length: 120 }, (_, i) => `filler-${String(i).padStart(3, "0")} ${"x".repeat(40)}`).join("\r\n")
+    }`;
+    sync.beforeWrite(chunk1, true);
+    screen.write(chunk1);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false, "chunk 1 must enter implicit clear-burst hold");
+    assertEquals(sync.snapshot !== undefined, true);
+    // Mid-burst inspection must stay in copy mode without giving up on the anchor prematurely!
+    assertEquals(scrollback.mode, "copy");
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const chunk2 = `\r\n${
+      Array.from({ length: 40 }, (_, i) => `entry-${String(i + 1).padStart(2, "0")}`).join("\r\n")
+    }`;
+    sync.beforeWrite(chunk2, true);
+    screen.write(chunk2);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false, "chunk 2 refreshes quiet-settle timer");
+    assertEquals(releasedCount, 0);
+
+    // Once output goes quiet for clearBurstQuietMs (50 ms), hold releases cleanly in one atomic repaint
+    // and copy mode re-centers right on the anchored middle line!
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assertEquals(releasedCount, 1);
+    assertEquals(sync.snapshot, undefined);
+    assertEquals(scrollback.mode, "copy");
+    assertEquals(scrollback.inspect().visibleRows[2], beforeMid);
+  } finally {
+    sync.dispose();
+  }
+});
+
 Deno.test("TerminalScrollbackController center resize anchor keeps middle line across height, width reflow, and agy CSI 3 J redraws", () => {
   const screen = new TerminalScreenController({ columns: 32, rows: 6, scrollbackLimit: 200 });
   for (let line = 1; line <= 40; line += 1) {
