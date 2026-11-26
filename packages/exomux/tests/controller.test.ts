@@ -1354,6 +1354,74 @@ Deno.test("Exomux skips truncation warning and resize wiggle when daemon restore
   }
 });
 
+Deno.test("Exomux skips truncated resize wiggle on populated main-screen sessions (e.g. agy) while still wiggling alternate-screen TUIs", async () => {
+  const mainSummary: ExomuxSessionSummary = {
+    id: "agy-main",
+    title: "agy",
+    commandLine: "agy",
+    status: "running",
+    running: true,
+    columns: 80,
+    rows: 24,
+    sequence: 500,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const altSummary: ExomuxSessionSummary = {
+    id: "vim-alt",
+    title: "vim",
+    commandLine: "vim",
+    status: "running",
+    running: true,
+    columns: 80,
+    rows: 24,
+    sequence: 500,
+    createdAt: 2,
+    updatedAt: 2,
+  };
+  const resizes: { id: string; columns: number; rows: number }[] = [];
+  const client: ExomuxClientPort = {
+    connected: true,
+    list: () => Promise.resolve([mainSummary, altSummary]),
+    spawn: () => Promise.resolve(mainSummary),
+    attach: (id) => {
+      if (id === mainSummary.id) {
+        return Promise.resolve({
+          session: mainSummary,
+          replay: [{ sessionId: id, sequence: 500, data: "recent transcript\r\n? for shortcuts" }],
+          truncated: true,
+        });
+      }
+      return Promise.resolve({
+        session: altSummary,
+        replay: [{ sessionId: id, sequence: 500, data: "\x1b[?1049h\x1b[1;1Hpartial diff" }],
+        truncated: true,
+      });
+    },
+    detach: () => Promise.resolve(true),
+    input: () => Promise.resolve(true),
+    resize: (id, columns, rows) => {
+      resizes.push({ id, columns, rows });
+      return Promise.resolve(true);
+    },
+    kill: () => Promise.resolve(true),
+    shutdownHost: () => Promise.resolve(true),
+    dispose: () => Promise.resolve(),
+  };
+  const controller = await createExomuxController({ client });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const mainResizes = resizes.filter((entry) => entry.id === mainSummary.id);
+    const altResizes = resizes.filter((entry) => entry.id === altSummary.id);
+    assertEquals(mainResizes, [], "populated main-screen truncated attach must not wiggle agy");
+    assertEquals(altResizes.length, 2, "alternate-screen truncated attach without snapshot must still wiggle");
+    assertEquals(altResizes[0]!.rows, 23);
+    assertEquals(altResizes[1]!.rows, 24);
+  } finally {
+    await controller.dispose();
+  }
+});
+
 Deno.test("Exomux snaps copy mode to live on window resize and trailing-debounces rapid resize storms", async () => {
   const host = new FakeExomuxHost();
   const session = host.seed("agy-resize", "agy");

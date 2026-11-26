@@ -173,3 +173,36 @@ session.
 - **Live isolated `exomux` + read-only `agy` (38.7 MB chat) verification:** both `[M]` Maximize and scrollback -> `[R]`
   Restore held cleanly with **zero mid-transcript scroll flash**, exited `[SCROLL]` immediately on resize, and snapped
   directly to the bottom prompt.
+
+## 2026-11-25 — Stop truncated-attach resize wiggle from triggering full `agy` re-dumps on resume
+
+### Prompt
+
+User detached/reattached their existing `exomux` session and reported: "it still did the massive scroll thing as soon as
+I resumed on all the agy windows."
+
+### Root cause
+
+- Inspecting `~/.local/state/deno-tui/exomux/host.json` (read-only) confirmed the user's running daemon predates
+  `screenSnapshot: true`.
+- On reattach, every long `agy` window had rotated past the daemon's 2 MiB replay buffer (`truncated: true`,
+  `snapshotRestored: false`). Although the daemon replayed the 2 MiB retained tail — which already populated the visible
+  main-screen transcript and bottom prompt — `#attachRuntime()` in `packages/exomux/controller.ts` unconditionally set
+  `needsWiggle = truncated && !snapshotRestored`, firing a two-step `(rows - 1) -> rows` resize wiggle on **every**
+  `agy` window simultaneously.
+- Each wiggle sent two `SIGWINCH`es to every `agy` window (triggering back-to-back `CSI 3 J` + 6–7 MB history re-dumps
+  through the older daemon) while the second resize's `#setHostSummary()` called `syncOutput.reset()` mid-dump.
+
+### Fix & verification
+
+- Scoped `needsWiggle` in `packages/exomux/controller.ts` (`#attachRuntime`) to sessions that actually require a repaint
+  on truncated non-snapshot attach: alternate-screen TUIs (`runtime.screen.alternate`), skipped replays, empty replays,
+  or blank screens (`isScreenBlank(runtime.screen)`). Populated main-screen inline apps (`agy`, shells, logs) skip the
+  wiggle entirely.
+- Skipped redundant same-size `resize` on focused attach when `!needsWiggle` and requested dimensions already match host
+  dimensions.
+- Seeded `runtime.syncOutput.recordStableFrame(...)` right after attach replay and after `#setHostSummary` screen
+  resizes, and raised `maxHoldMs` to `15_000 ms` (keeping `timeoutMs: 1_500 ms` for stalls) so active streaming redraws
+  stay frozen even across slow/older daemons or multi-window resizes.
+- Added regression coverage in `packages/exomux/tests/controller.test.ts` and live isolated detach/reattach verification
+  against an emulated legacy daemon (`screenSnapshot` stripped) running read-only `agy --conversation aee3f7f9-...`.

@@ -3933,21 +3933,30 @@ export class ExomuxController {
         }
         this.#setHostSummary(runtime, attachment.session);
         for (const frame of attachment.replay) this.#acceptOutput(runtime, frame, generation);
+        runtime.syncOutput.recordStableFrame(runtime.screen.cellRows(), runtime.screen.inspect());
         runtime.attached.value = true;
         // A truncated ring without a daemon snapshot cannot reconstruct a
-        // full-screen child (a nested exomux, vim, htop): the retained tail is
-        // diffs against a screen that scrolled out of the buffer long ago, so
-        // the window resumes blank until the child repaints. Ask it to, the
-        // only way a pty can: a real size change and back (an unchanged
-        // TIOCSWINSZ raises no SIGWINCH). When the daemon supplied a coherent
-        // snapshot (`snapshotRestored`), skip the wiggle.
-        const needsWiggle = truncated && !snapshotRestored;
+        // full-screen alternate-screen child (a nested exomux, vim, htop) or a
+        // blank screen whose replay was empty/skipped: ask it to repaint via a
+        // one-row resize wiggle. Inline main-screen apps (agy, shells, build
+        // logs) already have their visible viewport restored from the 2 MiB
+        // retained tail — wiggling them forces a destructive CSI 3 J clear and
+        // multi-megabyte history re-dump on every window on resume.
+        const needsWiggle = truncated && !snapshotRestored && (
+          runtime.screen.alternate ||
+          skippedReplay ||
+          attachment.replay.length === 0 ||
+          isScreenBlank(runtime.screen)
+        );
+        const host = runtime.summary.peek();
+        const sizeDiffers = runtime.requestedColumns !== host.columns || runtime.requestedRows !== host.rows;
         const focusedHere = exomuxWindowId(runtime.sessionId) === this.#focusedGeometryWindow;
         if (focusedHere) {
           runtime.sizeClaimed = true;
-          this.#scheduleTerminalResize(runtime, runtime.requestedColumns, runtime.requestedRows, needsWiggle);
+          if (needsWiggle || sizeDiffers) {
+            this.#scheduleTerminalResize(runtime, runtime.requestedColumns, runtime.requestedRows, needsWiggle);
+          }
         } else if (needsWiggle) {
-          const host = runtime.summary.peek();
           this.#scheduleTerminalResize(runtime, host.columns, host.rows, true);
         }
         runtime.renderRevision.value += 1;
@@ -4088,6 +4097,7 @@ export class ExomuxController {
       runtime.selection.clear();
       const wasCopyMode = runtime.scrollback.mode === "copy";
       runtime.screen.resize(normalized.columns, normalized.rows);
+      runtime.syncOutput.recordStableFrame(runtime.screen.cellRows(), runtime.screen.inspect());
       runtime.scrollback.exitCopyMode();
       if (wasCopyMode && this.status.peek().startsWith("Copy mode · ") && this.activeRuntime() === runtime) {
         this.status.value = `Live terminal · ${runtime.summary.peek().title}`;
@@ -4489,7 +4499,7 @@ function createTerminalRuntime(
   const syncOutput = new TerminalSynchronizedOutputController({
     screen,
     timeoutMs: 1_500,
-    maxHoldMs: 5_000,
+    maxHoldMs: 15_000,
     onTimeout: () => {
       renderRevision.value += 1;
     },
@@ -4522,6 +4532,13 @@ function disposeTerminalRuntime(runtime: ExomuxTerminalRuntime): void {
   runtime.attached.dispose();
   runtime.renderRevision.dispose();
   runtime.warning.dispose();
+}
+
+function isScreenBlank(screen: TerminalScreenController): boolean {
+  for (const row of screen.textRows()) {
+    if (row.trim().length > 0) return false;
+  }
+  return true;
 }
 
 function normalizeSessionList(input: readonly ExomuxSessionSummary[]): readonly ExomuxSessionSummary[] {
