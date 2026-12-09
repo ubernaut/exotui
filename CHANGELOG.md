@@ -6,6 +6,8 @@ quickly, but the affected entrypoint or module family should be named here.
 
 ## Unreleased
 
+## exotui 0.11.0 / exomux 0.7.0 — 2026-12-08
+
 - Anchored terminal copy-mode backscroll and eliminated `agy` resize scroll storms across core `exotui` and `exomux`:
   - `TerminalScreenController` adds O(1) scrollback ring eviction (`scrollbackEvictedRows`, `scrollbackClearedCount`),
     post-reflow row mapping (`reflowGeneration`, `mapRowFromLastReflow`), `synchronizedOutput`, zero-allocation CSI SGR

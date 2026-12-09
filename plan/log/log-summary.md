@@ -3,6 +3,16 @@
 The narrative history. Read this to see where things stand; the branch logs under `detail/` have the decisions, dead
 ends, and repro details behind it. Newest first.
 
+## December 8 release 0.11.0 / exomux 0.7.0
+
+`feature/release-0.11.0`: exotui `0.11.0` and exomux `0.7.0` (`v0.11.0`), shipping all work merged since `v0.10.1`:
+kitty chained placement & warning-timer hardening, native Mermaid line glyphs & arrowheads, terminal-app compatibility
+(DECCKM, DECSET 1004, OSC 52, DECSCUSR, width reflow, OSC 4/104, DECLRMM/DECSLRM, ANSI snapshot serialization, Shift+Alt
+window chords, Kitty keyboard/modifyOtherKeys, multi-client PTY ownership, promoted core host primitives),
+three-position Low-bandwidth mode (`Auto`/`On`/`Off`) with mouse step-down restoration, and `bug/agy-resize-scrollback`
+(O(1) anchored copy-mode scrollback, middle-line center resize anchoring, ~13.5× redraw speedup, and unsynchronized
+`CSI 3 J` burst coalescing). See `log/detail/feature--release-0.11.0.md`.
+
 ## November 25–December 8 Anchor copy-mode backscroll, center scrollback on resize, and stop `agy` resize storms
 
 `bug/agy-resize-scrollback` (carrying `bug/low-bandwidth-mouse-restore`): added O(1) scrollback ring eviction tracking
