@@ -3,6 +3,26 @@
 The narrative history. Read this to see where things stand; the branch logs under `detail/` have the decisions, dead
 ends, and repro details behind it. Newest first.
 
+## November 25–December 8 Anchor copy-mode backscroll, center scrollback on resize, and stop `agy` resize storms
+
+`bug/agy-resize-scrollback` (carrying `bug/low-bandwidth-mouse-restore`): added O(1) scrollback ring eviction tracking
+(`scrollbackEvictedRows`, `scrollbackClearedCount`), reflow row mapping (`mapRowFromLastReflow`),
+`resizeAnchor: "center"` on `TerminalScrollbackController`, fast-path CSI SGR / ASCII parsing and native base64 framing
+(~13.5× faster on 6.64 MB `agy` redraws), fixed the year-2026 false negative in `chunkMayLeaveSynchronizedOutputOpen()`
+and a drag-resize `SignalRecursiveUpdateError`, deferred PTY resize during border drags with trailing outer debounce,
+skipped truncated attach wiggles on populated main screens, and added `clearBurstQuietMs` coalescing for legacy
+unsynchronized `CSI 3 J` redraw bursts. Also replaced the Deno-only `std/testing/time.ts` import in
+`packages/exomux/tests/controller.test.ts` so Bun CI runs the full suite cleanly. See
+`log/detail/bug--agy-resize-scrollback.md`.
+
+## November 24 Fix mouse loss on low-bandwidth step-down (`1003l` → `1002h+1006h`)
+
+`bug/low-bandwidth-mouse-restore`: xterm-family terminals treat mouse tracking modes (`1000`/`1002`/`1003`) as mutually
+exclusive, so `createAnyMotionTracking.setEnabled(false)` emitting bare `\x1b[?1003l` mid-session disabled all mouse
+reporting whenever low-bandwidth mode engaged after launch. `setEnabled(false)` now re-asserts `\x1b[?1002h\x1b[?1006h`
+(configurable via `restoreSequence`) while `dispose()` still emits bare `\x1b[?1003l`, and `enqueue()` in Exomux now
+also wakes the 12 FPS render loop promptly for mouse interactions. See `log/detail/bug--low-bandwidth-mouse-restore.md`.
+
 ## November 23 Low-bandwidth mode (`Auto` / `On` / `Off`)
 
 `feature/low-bandwidth-mode`: added core wire-efficiency upgrades to `AnsiCanvasSink` (cross-range SGR persistence,

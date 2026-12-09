@@ -1374,14 +1374,15 @@ export function mountExomuxDesktop(
     reportError: reportInputError,
   });
   let ingressRevision = 0;
-  const enqueue = (operation: () => void | Promise<unknown>): Promise<void> => {
-    ingressRevision += 1;
-    return disposed ? operationQueue.whenIdle() : operationQueue.enqueueBarrier(operation);
-  };
   const bumpInputRender = (): void => {
     if (lowBandwidthActive.peek()) {
       app.tui.renderLoop.requestSoon(lowBandwidth.inspect().inputLatencyFloorMs);
     }
+  };
+  const enqueue = (operation: () => void | Promise<unknown>): Promise<void> => {
+    ingressRevision += 1;
+    bumpInputRender();
+    return disposed ? operationQueue.whenIdle() : operationQueue.enqueueBarrier(operation);
   };
   const enqueueRaw = (
     data: string | Uint8Array,
@@ -1404,10 +1405,14 @@ export function mountExomuxDesktop(
       ? operationQueue.whenIdle()
       : operationQueue.enqueueGuardedInput(sessionId, data, shouldWrite);
   };
+  const isInteractiveWindowResize = (): boolean => {
+    const inspection = controller.windowHost.inspect();
+    return inspection.interaction.active?.mode === "resize" || inspection.separatorResize !== undefined;
+  };
   const syncWindows = async (): Promise<void> => {
     await controller.syncWindowVisibility(bodyRect.peek());
     const projection = controller.windowHost.project(bodyRect.peek(), projectionOptions());
-    controller.syncTerminalGeometry(projection);
+    controller.syncTerminalGeometry(projection, false, isInteractiveWindowResize());
   };
   const runWindowCommand = async (
     command: WorkbenchWindowHostCommand,
@@ -3259,7 +3264,7 @@ export function mountExomuxDesktop(
         controller.syncTerminalGeometry(windowProjection.peek(), true);
       }
     }
-    if (result.handled) controller.syncTerminalGeometry(windowProjection.peek());
+    if (result.handled) controller.syncTerminalGeometry(windowProjection.peek(), false, isInteractiveWindowResize());
     if (result.command) {
       const command = result.command;
       void enqueue(() => runWindowCommand(command, true));
@@ -3391,7 +3396,7 @@ export function mountExomuxDesktop(
       hostInspection.separatorResize?.pointerId;
     if (activePointerId === event.pointerId) {
       const result = controller.windowHost.handlePointer(event, bodyRect.peek(), projectionOptions());
-      if (result.handled) controller.syncTerminalGeometry(windowProjection.peek());
+      if (result.handled) controller.syncTerminalGeometry(windowProjection.peek(), false, isInteractiveWindowResize());
       return result.handled;
     }
     if (
@@ -3432,7 +3437,7 @@ export function mountExomuxDesktop(
     ) {
       const result = controller.windowHost.handlePointer(event, bodyRect.peek(), projectionOptions());
       if (result.handled) {
-        controller.syncTerminalGeometry(windowProjection.peek());
+        controller.syncTerminalGeometry(windowProjection.peek(), false, isInteractiveWindowResize());
         return true;
       }
     }
@@ -4636,7 +4641,7 @@ export function mountExomuxDesktop(
   }));
   const scheduleGeometry = (): void => {
     if (disposed) return;
-    controller.syncTerminalGeometry(windowProjection.peek());
+    controller.syncTerminalGeometry(windowProjection.peek(), false, isInteractiveWindowResize());
     syncChildFocusReporting();
     syncAnyMotion();
   };
@@ -6127,18 +6132,16 @@ function paintTerminal(
   backdrop?: ExomuxBackdrop,
 ): void {
   const scrollback = runtime.scrollback.inspectViewport();
-  const syncSnapshot = !runtime.selection.active && scrollback.mode === "live"
-    ? runtime.syncOutput.snapshot
-    : undefined;
+  const syncSnapshot = !runtime.selection.active ? runtime.syncOutput.snapshot : undefined;
   const inspection = syncSnapshot ? syncSnapshot.inspection : runtime.screen.inspect();
   const rows = runtime.selection.active
     ? runtime.selection.rows
-    : scrollback.mode === "copy"
-    ? runtime.screen.cellRowsRange(scrollback.offset, scrollback.viewportRows)
     : syncSnapshot
     ? syncSnapshot.cells
+    : scrollback.mode === "copy"
+    ? runtime.screen.cellRowsRange(scrollback.offset, scrollback.viewportRows)
     : runtime.screen.cellRows();
-  if (!syncSnapshot && !runtime.selection.active && scrollback.mode === "live") {
+  if (!syncSnapshot && !runtime.selection.active) {
     runtime.syncOutput.recordStableFrame(rows, inspection);
   }
   const cursorActive = !runtime.selection.active && scrollback.mode === "live" && active && runtime.attached.peek() &&

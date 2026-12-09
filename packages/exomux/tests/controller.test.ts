@@ -4,7 +4,6 @@ import { assert, assertEquals, assertStringIncludes, assertThrows } from "./deps
 import { MemoryStore } from "@ubernaut/exotui";
 import { grWizardThemePalettes } from "@ubernaut/exotui";
 import { createTestMousePress } from "@ubernaut/exotui/testing";
-import { FakeTime } from "https://deno.land/std@0.192.0/testing/time.ts";
 import { createExomuxController, EXOMUX_WARNING_TTL_MS } from "../controller.ts";
 import {
   EXOMUX_T2_SWATCHES,
@@ -254,7 +253,20 @@ Deno.test("a warning's retirement timer survives its runtime's disposal", async 
   const session = host.seed("warned-then-gone", "doomed shell");
   const client = host.client();
   const controller = await createExomuxController({ client });
-  const time = new FakeTime();
+  const pendingTimers = new Map<number, { callback: () => void; delay: number }>();
+  let nextTimerId = 1_000_000;
+  let firedTimers = 0;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay = 0, ...args: unknown[]) => {
+    const id = nextTimerId++;
+    pendingTimers.set(id, { callback: () => callback(...args), delay: Number(delay) || 0 });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    if (typeof id === "number" && pendingTimers.delete(id)) return;
+    realClearTimeout(id);
+  }) as typeof clearTimeout;
   try {
     const runtime = controller.runtime(session.id)!;
     host.emit(session.id, "first");
@@ -269,9 +281,17 @@ Deno.test("a warning's retirement timer survives its runtime's disposal", async 
     assertEquals(controller.runtime(session.id), undefined);
 
     // The timer fires against the disposed runtime — and must do nothing.
-    time.tick(EXOMUX_WARNING_TTL_MS + 1);
+    for (const [id, entry] of [...pendingTimers]) {
+      if (entry.delay <= EXOMUX_WARNING_TTL_MS + 1) {
+        pendingTimers.delete(id);
+        entry.callback();
+        firedTimers += 1;
+      }
+    }
+    assert(firedTimers >= 1);
   } finally {
-    time.restore();
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
     await controller.dispose();
   }
 });
@@ -1349,6 +1369,127 @@ Deno.test("Exomux skips truncation warning and resize wiggle when daemon restore
     assertEquals(runtime.screen.textRows()[0], "SNAPSHOT OK");
     assertEquals(runtime.screen.textRows()[5], ">");
     assertEquals(resizes, [], "snapshot restoration must not trigger a truncated resize wiggle");
+  } finally {
+    await controller.dispose();
+  }
+});
+
+Deno.test("Exomux skips truncated resize wiggle on populated main-screen sessions (e.g. agy) while still wiggling alternate-screen TUIs", async () => {
+  const mainSummary: ExomuxSessionSummary = {
+    id: "agy-main",
+    title: "agy",
+    commandLine: "agy",
+    status: "running",
+    running: true,
+    columns: 80,
+    rows: 24,
+    sequence: 500,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const altSummary: ExomuxSessionSummary = {
+    id: "vim-alt",
+    title: "vim",
+    commandLine: "vim",
+    status: "running",
+    running: true,
+    columns: 80,
+    rows: 24,
+    sequence: 500,
+    createdAt: 2,
+    updatedAt: 2,
+  };
+  const resizes: { id: string; columns: number; rows: number }[] = [];
+  const client: ExomuxClientPort = {
+    connected: true,
+    list: () => Promise.resolve([mainSummary, altSummary]),
+    spawn: () => Promise.resolve(mainSummary),
+    attach: (id) => {
+      if (id === mainSummary.id) {
+        return Promise.resolve({
+          session: mainSummary,
+          replay: [{ sessionId: id, sequence: 500, data: "recent transcript\r\n? for shortcuts" }],
+          truncated: true,
+        });
+      }
+      return Promise.resolve({
+        session: altSummary,
+        replay: [{ sessionId: id, sequence: 500, data: "\x1b[?1049h\x1b[1;1Hpartial diff" }],
+        truncated: true,
+      });
+    },
+    detach: () => Promise.resolve(true),
+    input: () => Promise.resolve(true),
+    resize: (id, columns, rows) => {
+      resizes.push({ id, columns, rows });
+      return Promise.resolve(true);
+    },
+    kill: () => Promise.resolve(true),
+    shutdownHost: () => Promise.resolve(true),
+    dispose: () => Promise.resolve(),
+  };
+  const controller = await createExomuxController({ client });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const mainResizes = resizes.filter((entry) => entry.id === mainSummary.id);
+    const altResizes = resizes.filter((entry) => entry.id === altSummary.id);
+    assertEquals(mainResizes, [], "populated main-screen truncated attach must not wiggle agy");
+    assertEquals(altResizes.length, 2, "alternate-screen truncated attach without snapshot must still wiggle");
+    assertEquals(altResizes[0]!.rows, 23);
+    assertEquals(altResizes[1]!.rows, 24);
+  } finally {
+    await controller.dispose();
+  }
+});
+
+Deno.test("Exomux keeps the middle backscroll line centered on window resize and trailing-debounces rapid resize storms", async () => {
+  const host = new FakeExomuxHost();
+  const session = host.seed("agy-resize", "agy");
+  let now = 1_000;
+  const client = host.client();
+  const controller = await createExomuxController({ client, now: () => now, resizeDebounceMs: 40 });
+  try {
+    const runtime = controller.runtime(session.id)!;
+    for (let line = 1; line <= 60; line += 1) host.emit(session.id, `${line > 1 ? "\r\n" : ""}line-${line}`);
+    const projection = controller.windowHost.project(BOUNDS);
+    const projectSize = (columns: number, rows: number) => ({
+      ...projection,
+      windows: projection.windows.map((window) =>
+        window.id === exomuxWindowId(session.id)
+          ? { ...window, active: true, clientRect: { ...window.clientRect, width: columns, height: rows } }
+          : { ...window, active: false }
+      ),
+    });
+
+    // Enter copy mode and remember the middle visible line before resize.
+    runtime.scrollback.scrollLines(-20);
+    assertEquals(runtime.scrollback.mode, "copy");
+    const beforeRows = runtime.scrollback.inspect().visibleRows;
+    const middleLine = beforeRows[Math.floor(beforeRows.length / 2)]!;
+    client.resizes.splice(0);
+
+    // Rapid outer resize events coalesce via pure trailing debounce into ONE final PTY resize
+    // while keeping the middle line centered on screen (no forced snap to bottom!).
+    controller.syncTerminalGeometry(projectSize(90, 26));
+    now += 10;
+    controller.syncTerminalGeometry(projectSize(92, 28));
+    now += 10;
+    controller.syncTerminalGeometry(projectSize(94, 30));
+    now += 10;
+    controller.syncTerminalGeometry(projectSize(96, 30));
+    await Promise.resolve();
+    assertEquals(client.resizes.length, 0, "pure trailing debounce waits for rapid outer resizes to settle");
+    assertEquals(runtime.scrollback.mode, "copy", "resizing keeps copy mode instead of snapping to bottom");
+    const afterRows = runtime.scrollback.inspect().visibleRows;
+    assertEquals(
+      afterRows[Math.floor(afterRows.length / 2)],
+      middleLine,
+      "middle backscroll line stays centered across viewport resize",
+    );
+
+    now += 60;
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assertEquals(client.resizes, [{ sessionId: session.id, columns: 96, rows: 30 }]);
   } finally {
     await controller.dispose();
   }

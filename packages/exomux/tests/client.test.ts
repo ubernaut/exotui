@@ -942,16 +942,31 @@ for (const flowControlledReplay of [true, false]) {
       await waitFor(() => runtime.attached.peek() && runtime.lastSequence === 4, 4_000);
       assert(runtime.screen.textRows().join("\n").includes("before-during-after-again"));
       assertEquals(controller.inspect().attachedCount, 1);
-      // Overflow the daemon replay ring during another outage. Stale pixels
-      // must be cleared and the child asked to repaint through a resize nudge.
+      // Overflow the daemon replay ring during another outage. On the main screen,
+      // stale pixels must be cleared and the retained tail shown without a
+      // destructive resize wiggle (which forces inline apps like agy to clear
+      // and re-dump full history on every window on resume).
       sockets.at(-1)!.close(4000, "long-freeze");
       await waitFor(() => !client.connected);
-      const resizeCount = backend.handles[0]!.resizes.length;
+      const mainResizeCount = backend.handles[0]!.resizes.length;
       for (let index = 0; index < 6; index++) backend.handles[0]!.emit(`retained-${index} `);
       await waitFor(() => runtime.attached.peek() && runtime.lastSequence === 10, 4_000);
       assert(!runtime.screen.textRows().join("\n").includes("before-"));
       assert(runtime.screen.textRows().join("\n").includes("retained-5"));
-      await waitFor(() => backend.handles[0]!.resizes.length >= resizeCount + 2);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assertEquals(backend.handles[0]!.resizes.length, mainResizeCount);
+
+      // Overflowing while an alternate-screen TUI is active still asks the child
+      // to repaint through a two-step resize nudge when no snapshot is available.
+      backend.handles[0]!.emit("\x1b[?1049halt-before");
+      await waitFor(() => runtime.lastSequence === 11);
+      sockets.at(-1)!.close(4000, "alt-freeze");
+      await waitFor(() => !client.connected);
+      const altResizeCount = backend.handles[0]!.resizes.length;
+      for (let index = 0; index < 6; index++) backend.handles[0]!.emit(`alt-tail-${index} `);
+      await waitFor(() => runtime.attached.peek() && runtime.lastSequence === 17, 4_000);
+      assertEquals(runtime.screen.alternate, true);
+      await waitFor(() => backend.handles[0]!.resizes.length >= altResizeCount + 2);
       const resizes = backend.handles[0]!.resizes.slice(-2);
       assert(resizes[0]!.columns !== resizes[1]!.columns || resizes[0]!.rows !== resizes[1]!.rows);
     } finally {

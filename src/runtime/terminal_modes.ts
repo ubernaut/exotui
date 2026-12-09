@@ -65,10 +65,34 @@ export class TerminalModeTracker {
     const text = this.#pending + decoded;
     this.#pending = "";
     let index = 0;
-    while (index < text.length) {
+    const len = text.length;
+    while (index < len) {
       const escape = text.indexOf("\x1b", index);
       // Printable runs carry no sticky state, so skip them in one jump.
       if (escape < 0) break;
+      // Plain unmarked CSI without intermediates (SGR, cursor moves, erases)
+      // never changes tracked sticky mode state — skip without allocating.
+      if (escape + 2 < len && text.charCodeAt(escape + 1) === 0x5b) {
+        let cursor = escape + 2;
+        const first = text.charCodeAt(cursor);
+        if (first < 0x3c || first > 0x3f) {
+          while (cursor < len) {
+            const code = text.charCodeAt(cursor);
+            if ((code >= 0x30 && code <= 0x39) || code === 0x3b || code === 0x3a) {
+              cursor += 1;
+              continue;
+            }
+            break;
+          }
+          if (cursor < len) {
+            const final = text.charCodeAt(cursor);
+            if (final >= 0x40 && final <= 0x7e) {
+              index = cursor + 1;
+              continue;
+            }
+          }
+        }
+      }
       const parsed = parseTerminalControlSequence(text, escape);
       if (!parsed) {
         // A trailing partial sequence must survive into the next chunk.

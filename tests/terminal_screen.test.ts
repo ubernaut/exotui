@@ -7,7 +7,11 @@ import {
   type TerminalScrollbackCommandAction,
   terminalScrollbackCommands,
 } from "../src/app/terminal_commands.ts";
-import { serializeTerminalScreenSnapshot, TerminalScreenController } from "../src/runtime/terminal_screen.ts";
+import {
+  serializeTerminalScreenSnapshot,
+  TerminalScreenController,
+  TerminalSynchronizedOutputController,
+} from "../src/runtime/terminal_screen.ts";
 import { TerminalScrollbackController } from "../src/runtime/terminal_scrollback.ts";
 import { parseTerminalControlSequence, parseTerminalParams } from "../src/runtime/terminal_sequences.ts";
 import {
@@ -1488,4 +1492,445 @@ Deno.test("TerminalScreenController clamps vertical relative cursor moves to DEC
   // DECSTBM respects origin mode when homing the cursor.
   screen.write("\x1b[?6h\x1b[3;5r");
   assertEquals(screen.cursor, { column: 0, row: 2 });
+});
+
+Deno.test("TerminalScrollbackController anchors copy mode and selection across ring-buffer evictions", () => {
+  const screen = new TerminalScreenController({ columns: 16, rows: 3, scrollbackLimit: 10 });
+  for (let line = 1; line <= 18; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}line-${String(line).padStart(2, "0")}`);
+  }
+  // 18 lines total: 5 evicted, 10 in scrollback (line-06..line-15), 3 live (line-16..line-18).
+  assertEquals(screen.scrollbackRows, 10);
+  assertEquals(screen.scrollbackEvictedRows, 5);
+
+  const scrollback = new TerminalScrollbackController({ screen, viewportRows: 3 });
+  scrollback.scrollLines(-5);
+  assertEquals(scrollback.mode, "copy");
+  assertEquals(scrollback.offset, 5);
+  assertEquals(scrollback.inspect().visibleRows, ["line-11", "line-12", "line-13"]);
+
+  scrollback.setSelection(5, 6);
+  assertEquals(scrollback.copySelection(), "line-11\nline-12");
+
+  // Streaming 3 more lines evicts line-06..line-08 from the front of the ring;
+  // copy mode must shift its offset and selection to stay on the exact same lines.
+  screen.write("\r\nline-19\r\nline-20\r\nline-21");
+  assertEquals(screen.scrollbackEvictedRows, 8);
+  assertEquals(scrollback.mode, "copy");
+  assertEquals(scrollback.offset, 2);
+  assertEquals(scrollback.inspect().visibleRows, ["line-11", "line-12", "line-13"]);
+  assertEquals(scrollback.copySelection(), "line-11\nline-12");
+
+  // Relative scroll after eviction moves from the anchored position, not the stale index.
+  assertEquals(scrollback.scrollLines(-1), 1);
+  assertEquals(scrollback.inspect().visibleRows, ["line-10", "line-11", "line-12"]);
+
+  // Once the viewed rows age completely off the ring, offset clamps cleanly at 0 without jumping to live.
+  for (let line = 22; line <= 35; line += 1) screen.write(`\r\nline-${line}`);
+  assertEquals(scrollback.mode, "copy");
+  assertEquals(scrollback.offset, 0);
+  assertEquals(scrollback.inspect().visibleRows, ["line-23", "line-24", "line-25"]);
+});
+
+Deno.test("TerminalScrollbackController snaps to live on CSI 3 J clear and optional resize", () => {
+  const screen = new TerminalScreenController({ columns: 16, rows: 3, scrollbackLimit: 20 });
+  for (let line = 1; line <= 12; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}row-${line}`);
+  }
+  const scrollback = new TerminalScrollbackController({
+    screen,
+    viewportRows: 3,
+    snapToLiveOnResize: true,
+  });
+
+  // No-op viewport updates preserve copy mode.
+  scrollback.scrollLines(-4);
+  assertEquals(scrollback.mode, "copy");
+  scrollback.setViewportRows(3);
+  assertEquals(scrollback.mode, "copy");
+
+  // Changing viewport height snaps back to live bottom.
+  scrollback.setViewportRows(4);
+  assertEquals(scrollback.mode, "live");
+
+  // Changing screen width snaps back to live bottom as well.
+  scrollback.scrollLines(-3);
+  assertEquals(scrollback.mode, "copy");
+  screen.resize(24, 3);
+  assertEquals(scrollback.mode, "live");
+  assertEquals(scrollback.offset, scrollback.inspectViewport().maxOffset);
+
+  // Explicit scrollback wipe (`CSI 3 J`, e.g. agy redraw on resize) followed by
+  // fresh history snaps to live instead of clamping offset to row 0.
+  scrollback.scrollLines(-3);
+  assertEquals(scrollback.mode, "copy");
+  screen.write("\x1b[2J\x1b[3J\x1b[H");
+  for (let line = 1; line <= 10; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}replayed-${line}`);
+  }
+  assertEquals(scrollback.mode, "live");
+  assertEquals(scrollback.inspect().visibleRows, ["replayed-7", "replayed-8", "replayed-9", "replayed-10"]);
+});
+
+Deno.test("TerminalScreenController fast SGR path matches extended, malformed, colon, and pending-wrap semantics", () => {
+  const screen = new TerminalScreenController({ columns: 8, rows: 3 });
+  // Truecolor + indexed + underline color + combined reset + clamped >255 + empty-reset forms
+  screen.write("\x1b[1;38;2;10;20;300;48;5;200;58;2;1;2;3mA");
+  // Malformed/truncated extended colors must consume their parameters without resetting or setting color
+  screen.write("\x1b[38;2;1;;3;3mB");
+  screen.write("\x1b[38;5;mC");
+  screen.write("\x1b[38;9;4mD");
+  screen.write("\x1b[38;2;1;2mE");
+  screen.write("\x1b[4:3;38:2::4:5:6mF");
+  screen.write("\x1b[mG");
+  // Pending wrap at right edge must survive plain SGR and wrap cleanly on the next printable char.
+  screen.write("\x1b[38;2;12;34;56mH\x1b[mI");
+
+  const row0 = screen.cellRows()[0]!;
+  const row1 = screen.cellRows()[1]!;
+  assertEquals(row0[0], {
+    char: "A",
+    bold: true,
+    foreground: encodeTerminalRgbColor(10, 20, 255),
+    background: encodeTerminalIndexedColor(200),
+    underlineColor: encodeTerminalRgbColor(1, 2, 3),
+  });
+  // B kept A's foreground/background and picked up italic (3) after consuming 5 params of malformed 38;2;1;;3
+  assertEquals(row0[1]?.char, "B");
+  assertEquals(row0[1]?.italic, true);
+  assertEquals(row0[1]?.foreground, encodeTerminalRgbColor(10, 20, 255));
+  // C did not reset style on empty 38;5;
+  assertEquals(row0[2]?.char, "C");
+  assertEquals(row0[2]?.bold, true);
+  // D consumed unknown mode 9 and applied underline (4)
+  assertEquals(row0[3]?.char, "D");
+  assertEquals(row0[3]?.underline, true);
+  // E kept style after truncated 38;2;1;2
+  assertEquals(row0[4]?.char, "E");
+  assertEquals(row0[4]?.underline, true);
+  // F used colon fallback (curly underline + colon RGB)
+  assertEquals(row0[5]?.char, "F");
+  assertEquals(row0[5]?.underlineStyle, "wavy");
+  assertEquals(row0[5]?.foreground, encodeTerminalRgbColor(4, 5, 6));
+  // G reset cleanly via \x1b[m
+  assertEquals(row0[6], { char: "G" });
+  // H filled last column with deferred wrap preserved across \x1b[m; I wrapped to row 1 col 0
+  assertEquals(row0[7]?.char, "H");
+  assertEquals(row0[7]?.softWrapped, true);
+  assertEquals(row0[7]?.foreground, encodeTerminalRgbColor(12, 34, 56));
+  assertEquals(row1[0], { char: "I" });
+
+  // Chunk-split SGRs across write boundaries must parse identically.
+  const split = new TerminalScreenController({ columns: 8, rows: 2 });
+  for (const part of ["\x1b[38;2;1", "23;45", ";67mX\x1b[", "mY"]) split.write(part);
+  assertEquals(split.cellRows()[0]![0]?.foreground, encodeTerminalRgbColor(123, 45, 67));
+  assertEquals(split.cellRows()[0]![1], { char: "Y" });
+});
+
+Deno.test("TerminalScreenController ASCII run fast path preserves wide pairs, combining marks, REP, and ring compaction", () => {
+  const screen = new TerminalScreenController({ columns: 12, rows: 3, scrollbackLimit: 1200 });
+  // Place wide glyphs then overwrite both owner and continuation halves from an ASCII run.
+  screen.write("ab中cd漢ef");
+  screen.write("\x1b[1;3HXY"); // overwrites 中 (col 2-3)
+  screen.write("\x1b[1;8HZ"); // overwrites continuation half of 漢 (col 7) -> blanks owner at col 6
+  assertEquals(screen.textRows()[0], "abXYcd Zef");
+
+  // Combining mark immediately after an ASCII run attaches to the last ASCII cell, and CSI b repeats it.
+  screen.write("\x1b[2;1Hcafe\u0301\x1b[2b");
+  assertEquals(screen.cellRows()[1]![3]?.char, "e\u0301");
+  assertEquals(screen.cellRows()[1]![4]?.char, "e\u0301");
+  assertEquals(screen.cellRows()[1]![5]?.char, "e\u0301");
+
+  // Push >2,500 lines (including multi-UTF-16 emoji clusters) to trigger multiple ring compactions (>1024 head).
+  screen.write("\x1b[3;1H");
+  for (let line = 1; line <= 2_600; line += 1) {
+    screen.write(`\r\n${line === 2_599 ? "👨‍👩‍👧‍👦" : "L"}-${line}`);
+  }
+  assertEquals(screen.scrollbackRows, 1200);
+  assertEquals(screen.scrollbackEvictedRows, 1400);
+  const firstRetained = screen.cellRowsRange(0, 1)[0]!.map((c) => c.char).join("").trimEnd();
+  const lastScrollback = screen.cellRowsRange(1199, 1)[0]!.map((c) => c.char).join("").trimEnd();
+  assertEquals(firstRetained, "L-1398");
+  assertEquals(lastScrollback, "L-2597");
+  assertEquals(screen.scrollbackTextRows()[0], "L-1398");
+  assertEquals(screen.scrollbackTextRows()[1199], "L-2597");
+  assertEquals(screen.inspectGlyphs().retainedGlyphExtraUtf16Units > 0, true);
+
+  // Growing viewport pulls the most recent scrollback row cleanly from the ring tail.
+  screen.resize(12, 4);
+  assertEquals(screen.scrollbackRows, 1199);
+  assertEquals(screen.textRows()[0], "L-2597");
+
+  // CSI 3 J clears ring + head cleanly and releases retained glyph extras in scrollback.
+  screen.write("\r\n\r\n\r\n\r\n"); // push emoji row into scrollback
+  screen.write("\x1b[2J\x1b[3J\x1b[H");
+  assertEquals(screen.scrollbackRows, 0);
+  assertEquals(screen.inspectGlyphs().retainedGlyphExtraUtf16Units, 0);
+});
+
+Deno.test("TerminalSynchronizedOutputController extends active streaming holds up to maxHoldMs and still times out on stalls", async () => {
+  const screen = new TerminalScreenController({ columns: 20, rows: 3 });
+  screen.write("stable-frame");
+  let timeouts = 0;
+  const sync = new TerminalSynchronizedOutputController({
+    screen,
+    timeoutMs: 40,
+    maxHoldMs: 180,
+    onTimeout: () => {
+      timeouts += 1;
+    },
+  });
+  try {
+    // Open mode 2026 and stream active chunks every 20 ms for 80 ms (> timeoutMs=40, < maxHoldMs=180).
+    const open = "\x1b[?2026h\x1b[2J\x1b[Hchunk-1";
+    sync.beforeWrite(open, true);
+    screen.write(open);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false);
+    assertEquals(sync.snapshot !== undefined, true);
+
+    for (let step = 2; step <= 5; step += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const chunk = `\r\nchunk-${step}`;
+      sync.beforeWrite(chunk, true);
+      screen.write(chunk);
+      assertEquals(sync.afterWrite(screen.inspect(), true), false);
+      assertEquals(sync.snapshot !== undefined, true);
+    }
+    assertEquals(timeouts, 0);
+
+    // Closing mode 2026 releases cleanly with zero timeouts.
+    const close = "\r\nfinal\x1b[?2026l";
+    sync.beforeWrite(close, true);
+    screen.write(close);
+    assertEquals(sync.afterWrite(screen.inspect(), true), true);
+    assertEquals(sync.snapshot, undefined);
+    assertEquals(timeouts, 0);
+
+    // A stalled open block with no incoming chunks still releases after timeoutMs inactivity.
+    const stall = "\x1b[?2026hstalled";
+    sync.beforeWrite(stall, true);
+    screen.write(stall);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false);
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    assertEquals(timeouts, 1);
+    assertEquals(sync.snapshot, undefined);
+
+    // Reset and verify maxHoldMs ceiling releases even when chunks stream continuously without ?2026l.
+    sync.reset();
+    screen.write("\x1b[?2026l\x1b[2J\x1b[Hfresh");
+    const floodOpen = "\x1b[?2026hflood-0";
+    sync.beforeWrite(floodOpen, true);
+    screen.write(floodOpen);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false);
+    let released = false;
+    for (let step = 1; step <= 14; step += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const chunk = `-${step}`;
+      sync.beforeWrite(chunk, true);
+      screen.write(chunk);
+      if (sync.afterWrite(screen.inspect(), true)) {
+        released = true;
+        break;
+      }
+    }
+    assertEquals(released, true);
+    assertEquals(sync.snapshot, undefined);
+  } finally {
+    sync.dispose();
+  }
+});
+
+Deno.test("TerminalSynchronizedOutputController ignores plain 2026 text dates and holds across mid-sync resizes", () => {
+  const screen = new TerminalScreenController({ columns: 32, rows: 3 });
+  screen.write("BEFORE-SYNC");
+  const sync = new TerminalSynchronizedOutputController({ screen, timeoutMs: 500, maxHoldMs: 2_000 });
+  try {
+    // A chunk opening ?2026h followed later by a plain-text 2026 date and 'l' (e.g. "2026-11-25 live")
+    // must still detect the open DECSET 2026 sequence and capture the pre-sync snapshot (both string and bytes).
+    const openBytes = new TextEncoder().encode("\x1b[?2026h\x1b[2J\x1b[H2026-11-25 live log");
+    sync.beforeWrite(openBytes, true);
+    screen.write(openBytes);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false);
+    assertEquals(
+      sync.snapshot?.cells[0]!.slice(0, 11).map((c) => c.char).join(""),
+      "BEFORE-SYNC",
+    );
+
+    // A mid-sync resize invalidates the prior snapshot geometry; holdFrame re-arms the hold for the rest of the stream.
+    sync.reset();
+    screen.resize(40, 4);
+    sync.holdFrame(screen.cellRows(), screen.inspect());
+    assertEquals(sync.snapshot !== undefined, true);
+    const midChunk = new TextEncoder().encode("\r\nstill-mid-sync-stream");
+    sync.beforeWrite(midChunk, true);
+    screen.write(midChunk);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false);
+
+    // Closing ?2026l releases atomically.
+    const closeChunk = new TextEncoder().encode("\r\nDONE\x1b[?2026l");
+    sync.beforeWrite(closeChunk, true);
+    screen.write(closeChunk);
+    assertEquals(sync.afterWrite(screen.inspect(), true), true);
+    assertEquals(sync.snapshot, undefined);
+  } finally {
+    sync.dispose();
+  }
+});
+
+Deno.test("TerminalSynchronizedOutputController coalesces unsynchronized CSI 3 J redraw bursts without delaying plain clear", async () => {
+  const screen = new TerminalScreenController({ columns: 32, rows: 4, scrollbackLimit: 200 });
+  for (let line = 1; line <= 40; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}line-${String(line).padStart(2, "0")}`);
+  }
+  let releasedCount = 0;
+  let syncRef: TerminalSynchronizedOutputController | undefined;
+  const scrollback = new TerminalScrollbackController({
+    screen,
+    viewportRows: 4,
+    resizeAnchor: "center",
+    isOutputHeld: () => syncRef?.snapshot !== undefined,
+  });
+  const sync = new TerminalSynchronizedOutputController({
+    screen,
+    timeoutMs: 200,
+    maxHoldMs: 1_000,
+    clearBurstQuietMs: 50,
+    captureRows: () => {
+      const vp = scrollback.inspectViewport();
+      return vp.mode === "copy" ? screen.cellRowsRange(vp.offset, vp.viewportRows) : screen.cellRows();
+    },
+    onTimeout: () => {
+      releasedCount += 1;
+    },
+  });
+  syncRef = sync;
+  try {
+    // 1. Plain small `clear` (< 4 KiB) paints immediately with 0 ms delay.
+    const smallClear = "\x1b[2J\x1b[3J\x1b[H$ ";
+    sync.beforeWrite(smallClear, true);
+    screen.write(smallClear);
+    assertEquals(sync.afterWrite(screen.inspect(), true), true);
+    assertEquals(sync.snapshot, undefined);
+
+    // Refill history, scroll up to line-20 in the middle, and arm resize anchor.
+    for (let line = 1; line <= 40; line += 1) {
+      screen.write(`${line > 1 ? "\r\n" : ""}entry-${String(line).padStart(2, "0")}`);
+    }
+    scrollback.scrollLines(-20);
+    const beforeMid = scrollback.inspect().visibleRows[2]!;
+    scrollback.prepareResize();
+    screen.resize(40, 4);
+
+    // 2. Unsynchronized CSI 3 J followed by multi-kilobyte streaming chunks (no ?2026h, matching legacy agy):
+    // must freeze on chunk 1, suppress intermediate scroll-storm repaints, and keep copy-mode re-anchor waiting
+    // until the burst finishes settling!
+    const chunk1 = `\x1b[2J\x1b[3J\x1b[H${
+      Array.from({ length: 120 }, (_, i) => `filler-${String(i).padStart(3, "0")} ${"x".repeat(40)}`).join("\r\n")
+    }`;
+    sync.beforeWrite(chunk1, true);
+    screen.write(chunk1);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false, "chunk 1 must enter implicit clear-burst hold");
+    assertEquals(sync.snapshot !== undefined, true);
+    // Mid-burst inspection must stay in copy mode without giving up on the anchor prematurely!
+    assertEquals(scrollback.mode, "copy");
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const chunk2 = `\r\n${
+      Array.from({ length: 40 }, (_, i) => `entry-${String(i + 1).padStart(2, "0")}`).join("\r\n")
+    }`;
+    sync.beforeWrite(chunk2, true);
+    screen.write(chunk2);
+    assertEquals(sync.afterWrite(screen.inspect(), true), false, "chunk 2 refreshes quiet-settle timer");
+    assertEquals(releasedCount, 0);
+
+    // Once output goes quiet for clearBurstQuietMs (50 ms), hold releases cleanly in one atomic repaint
+    // and copy mode re-centers right on the anchored middle line!
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assertEquals(releasedCount, 1);
+    assertEquals(sync.snapshot, undefined);
+    assertEquals(scrollback.mode, "copy");
+    assertEquals(scrollback.inspect().visibleRows[2], beforeMid);
+  } finally {
+    sync.dispose();
+  }
+});
+
+Deno.test("TerminalScrollbackController center resize anchor keeps middle line across height, width reflow, and agy CSI 3 J redraws", () => {
+  const screen = new TerminalScreenController({ columns: 32, rows: 6, scrollbackLimit: 200 });
+  for (let line = 1; line <= 40; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}entry-${String(line).padStart(2, "0")} unique-marker-${line}`);
+  }
+  const scrollback = new TerminalScrollbackController({
+    screen,
+    viewportRows: 6,
+    resizeAnchor: "center",
+  });
+
+  // Scroll back so entry-20 is in the middle of the 6-row viewport (rows 16..21, mid index 3 = entry-20).
+  scrollback.scrollLines(-18);
+  assertEquals(scrollback.mode, "copy");
+  const initialVisible = scrollback.inspect().visibleRows;
+  const middleLine = initialVisible[Math.floor(initialVisible.length / 2)]!;
+  assertEquals(middleLine, "entry-20 unique-marker-20");
+
+  // 1. Growing viewport height (6 -> 10) keeps entry-20 dead-center in the 10-row viewport.
+  scrollback.prepareResize();
+  scrollback.setViewportRows(10);
+  screen.resize(32, 10);
+  assertEquals(scrollback.mode, "copy");
+  const tallerVisible = scrollback.inspect().visibleRows;
+  assertEquals(tallerVisible[Math.floor(tallerVisible.length / 2)], middleLine);
+
+  // 2. Narrowing width (32 -> 18) wraps every line to 2 rows; reflow mapping keeps entry-20 centered!
+  scrollback.prepareResize();
+  screen.resize(18, 10);
+  assertEquals(scrollback.mode, "copy");
+  const narrowVisible = scrollback.inspect().visibleRows;
+  assertEquals(
+    narrowVisible.some((row) => row.includes("entry-20")),
+    true,
+    `expected entry-20 to remain centered on screen after width reflow, got: ${JSON.stringify(narrowVisible)}`,
+  );
+
+  // 3. Widening back + simulating agy's CSI 2J + CSI 3J + tiny composer frame + ?2026h full-history redraw + ?2026l:
+  // copy mode stays anchored past the interim composer frame and re-centers right on entry-20 after ?2026l closes.
+  scrollback.prepareResize();
+  scrollback.setViewportRows(8);
+  screen.resize(40, 8);
+  screen.write("\x1b[2J\x1b[3J\x1b[H");
+  // Trigger intermediate inspection while screen is cleared and after an interim composer-only frame.
+  assertEquals(scrollback.mode, "copy");
+  screen.write("\x1b[?2026h? for shortcuts\x1b[?2026l");
+  assertEquals(scrollback.mode, "copy");
+  screen.write("\x1b[?2026h\x1b[H");
+  for (let line = 1; line <= 40; line += 1) {
+    screen.write(`${line > 1 ? "\r\n" : ""}entry-${String(line).padStart(2, "0")} unique-marker-${line}`);
+  }
+  assertEquals(scrollback.mode, "copy");
+  screen.write("\x1b[?2026l");
+  assertEquals(scrollback.mode, "copy");
+  const reanchoredVisible = scrollback.inspect().visibleRows;
+  assertEquals(reanchoredVisible[Math.floor(reanchoredVisible.length / 2)], middleLine);
+
+  // 3b. Widening a wrapped continuation line that moves into the middle of a longer line
+  // and spills onto the next line across CSI 3 J redraw still re-centers accurately.
+  scrollback.prepareResize();
+  screen.resize(60, 8);
+  screen.write("\x1b[2J\x1b[3J\x1b[H\x1b[?2026h");
+  for (let line = 1; line <= 40; line += 1) {
+    const body = line === 20
+      ? "prefix-before-anchor entry-20 unique-\r\nmarker-20 trailing-after-wrap"
+      : `entry-${String(line).padStart(2, "0")} unique-marker-${line}`;
+    screen.write(`${line > 1 ? "\r\n" : ""}${body}`);
+  }
+  screen.write("\x1b[?2026l");
+  assertEquals(scrollback.mode, "copy");
+  assertEquals(
+    scrollback.inspect().visibleRows.some((row) => row.includes("entry-20")),
+    true,
+  );
+
+  // 4. An explicit CSI 3 J outside of a resize still snaps back to live bottom.
+  screen.write("\x1b[2J\x1b[3J\x1b[Hfresh-after-clear");
+  assertEquals(scrollback.mode, "live");
 });
