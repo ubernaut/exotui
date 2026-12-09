@@ -279,3 +279,18 @@ User tested and reported: "scrollback resize lands on the right spot but both st
 - Wired `clearBurstQuietMs: 800` and `isOutputHeld` in `packages/exomux/controller.ts`.
 - Added unit tests in `tests/terminal_screen.test.ts` and verified end-to-end on real unsynchronized `agy` (`NO-DECRQM`)
   64 KiB streams in both live and deep-scrollback modes.
+
+## 2026-12-08 — Pre-merge reconciliation and full gate verification
+
+- Regenerated `docs/api-stable-baseline.json` (adding documented stable type `TerminalScrollbackResizeAnchor`) and
+  `docs/api-reference.md`.
+- Added branch summary entries to `CHANGELOG.md` and `plan/log/log-summary.md`.
+- Replaced the Deno-only `https://deno.land/std@0.192.0/testing/time.ts` `FakeTime` import in
+  `packages/exomux/tests/controller.test.ts` with a scoped deterministic timer interceptor so Bun CI runs the full suite
+  cleanly.
+- Verified on `205fb048`:
+  - `deno task health` exited `0` (53/53 gates: root `4,212 passed / 42 steps / 8 ignored`, exomux `606 passed`, web
+    `68 passed`, workers `54 passed`, 0 failures).
+  - `deno task release-check -- --clean` exited `0` (`ok release dry run`).
+  - `npm test --prefix packages/exomux-npm` exited `0` (`14/14 passed`).
+  - `cd packages/exomux && deno publish --dry-run` exited `0`.
