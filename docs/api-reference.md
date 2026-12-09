@@ -10,9 +10,9 @@ separate while shared module declarations are listed once with explicit entrypoi
 - Module visits: 1149
 - Unique re-export declarations: 756
 - Re-export declaration visits: 1146
-- Unique symbol declarations: 5221
-- Symbol declaration visits: 10624
-- Documented symbol declarations: 5190
+- Unique symbol declarations: 5222
+- Symbol declaration visits: 10628
+- Documented symbol declarations: 5191
 - Documentation coverage: 99.41%
 - Duplicate symbol groups: 0
 - Missing targets: 0
@@ -21,12 +21,12 @@ separate while shared module declarations are listed once with explicit entrypoi
 
 | Specifier             | Path                                 | Runtime  | Stability    | Modules | Symbols |    Docs |
 | --------------------- | ------------------------------------ | -------- | ------------ | ------: | ------: | ------: |
-| `.`                   | `./mod.ts`                           | terminal | stable       |     464 |    4433 | 100.00% |
+| `.`                   | `./mod.ts`                           | terminal | stable       |     464 |    4434 | 100.00% |
 | `./app`               | `./mod.app.ts`                       | terminal | beta         |      53 |     106 |  98.11% |
 | `./document`          | `./mod.document.ts`                  | shared   | beta         |      12 |      89 | 100.00% |
 | `./mermaid`           | `./mod.mermaid.ts`                   | shared   | experimental |      12 |      65 | 100.00% |
 | `./mermaid/headless`  | `./mod.mermaid_headless.ts`          | terminal | experimental |       5 |      14 | 100.00% |
-| `./web`               | `./mod.web.ts`                       | browser  | beta         |     369 |    3737 | 100.00% |
+| `./web`               | `./mod.web.ts`                       | browser  | beta         |     369 |    3738 | 100.00% |
 | `./shell`             | `./mod.shell.ts`                     | shared   | beta         |      23 |     181 | 100.00% |
 | `./remote`            | `./mod.remote.ts`                    | remote   | experimental |      14 |     137 | 100.00% |
 | `./three-ascii`       | `./mod.three_ascii.ts`               | shared   | experimental |      13 |      83 | 100.00% |
@@ -34,8 +34,8 @@ separate while shared module declarations are listed once with explicit entrypoi
 | `./viz/three`         | `./src/viz/three/mod.ts`             | shared   | experimental |       3 |      10 |  90.00% |
 | `./showcase`          | `./src/showcase/mod.ts`              | shared   | beta         |       6 |      53 |  98.11% |
 | `./theme`             | `./mod.theme.ts`                     | shared   | beta         |      16 |     264 | 100.00% |
-| `./runtime`           | `./mod.runtime.ts`                   | shared   | beta         |      93 |     933 | 100.00% |
-| `./terminal`          | `./mod.terminal.ts`                  | terminal | beta         |      27 |     243 |  99.59% |
+| `./runtime`           | `./mod.runtime.ts`                   | shared   | beta         |      93 |     934 | 100.00% |
+| `./terminal`          | `./mod.terminal.ts`                  | terminal | beta         |      27 |     244 |  99.59% |
 | `./testing`           | `./mod.testing.ts`                   | terminal | beta         |      16 |     109 | 100.00% |
 | `./layout/yoga`       | `./src/layout/solvers/yoga.ts`       | shared   | experimental |       1 |       4 | 100.00% |
 | `./layout/taffy`      | `./src/layout/taffy.ts`              | shared   | experimental |       2 |      24 | 100.00% |
@@ -50,8 +50,8 @@ Full terminal package with core TUI runtime, widgets, app primitives, themes, ru
 - Stability: stable
 - Modules: 464
 - Re-export declarations: 465
-- Exported symbols: 4433
-- Documented symbols: 4433
+- Exported symbols: 4434
+- Documented symbols: 4434
 - Documentation coverage: 100.00%
 - Duplicate symbols: 0
 - Missing targets: 0
@@ -125,8 +125,8 @@ Standalone browser-safe package for shared controllers, themes, layout, canvas s
 - Stability: beta
 - Modules: 369
 - Re-export declarations: 371
-- Exported symbols: 3737
-- Documented symbols: 3737
+- Exported symbols: 3738
+- Documented symbols: 3738
 - Documentation coverage: 100.00%
 - Duplicate symbols: 0
 - Missing targets: 0
@@ -245,8 +245,8 @@ Shared runtime primitives for scheduling, storage, workers, resources, diagnosti
 - Stability: beta
 - Modules: 93
 - Re-export declarations: 92
-- Exported symbols: 933
-- Documented symbols: 933
+- Exported symbols: 934
+- Documented symbols: 934
 - Documentation coverage: 100.00%
 - Duplicate symbols: 0
 - Missing targets: 0
@@ -260,8 +260,8 @@ Terminal parser, screen, shell, backend, PTY, workspace, and input-reader primit
 - Stability: beta
 - Modules: 27
 - Re-export declarations: 26
-- Exported symbols: 243
-- Documented symbols: 242
+- Exported symbols: 244
+- Documented symbols: 243
 - Documentation coverage: 99.59%
 - Duplicate symbols: 0
 - Missing targets: 0
@@ -756,7 +756,7 @@ Real Taffy WASM layout solver over the pinned npm:taffy-layout distribution.
 | [`src/runtime/terminal_queries.ts`](#src-runtime-terminal-queries-ts)                                 | `.`, `./runtime`                         |          0 |       4 |          4 |
 | [`src/runtime/terminal_sanitizer.ts`](#src-runtime-terminal-sanitizer-ts)                             | `.`, `./runtime`                         |          0 |       4 |          4 |
 | [`src/runtime/terminal_screen.ts`](#src-runtime-terminal-screen-ts)                                   | `.`, `./web`, `./runtime`, `./terminal`  |          0 |      14 |         14 |
-| [`src/runtime/terminal_scrollback.ts`](#src-runtime-terminal-scrollback-ts)                           | `.`, `./web`, `./runtime`, `./terminal`  |          0 |       6 |          6 |
+| [`src/runtime/terminal_scrollback.ts`](#src-runtime-terminal-scrollback-ts)                           | `.`, `./web`, `./runtime`, `./terminal`  |          0 |       7 |          7 |
 | [`src/runtime/terminal_selection.ts`](#src-runtime-terminal-selection-ts)                             | `.`, `./web`, `./runtime`, `./terminal`  |          0 |       2 |          2 |
 | [`src/runtime/terminal_sequences.ts`](#src-runtime-terminal-sequences-ts)                             | `./terminal`                             |          0 |       3 |          3 |
 | [`src/runtime/terminal_services.ts`](#src-runtime-terminal-services-ts)                               | `.`, `./runtime`                         |          0 |      34 |         34 |
@@ -8542,6 +8542,7 @@ _Entrypoints: `.`, `./web`, `./runtime`, `./terminal`_
 | `TerminalScrollbackControllerOptions`  | interface | yes       | yes   |
 | `TerminalScrollbackInspection`         | interface | yes       | yes   |
 | `TerminalScrollbackMode`               | type      | yes       | yes   |
+| `TerminalScrollbackResizeAnchor`       | type      | yes       | yes   |
 | `TerminalScrollbackSelection`          | interface | yes       | yes   |
 | `TerminalScrollbackViewportInspection` | interface | yes       | yes   |
 

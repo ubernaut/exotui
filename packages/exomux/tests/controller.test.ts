@@ -4,7 +4,6 @@ import { assert, assertEquals, assertStringIncludes, assertThrows } from "./deps
 import { MemoryStore } from "@ubernaut/exotui";
 import { grWizardThemePalettes } from "@ubernaut/exotui";
 import { createTestMousePress } from "@ubernaut/exotui/testing";
-import { FakeTime } from "https://deno.land/std@0.192.0/testing/time.ts";
 import { createExomuxController, EXOMUX_WARNING_TTL_MS } from "../controller.ts";
 import {
   EXOMUX_T2_SWATCHES,
@@ -254,7 +253,20 @@ Deno.test("a warning's retirement timer survives its runtime's disposal", async 
   const session = host.seed("warned-then-gone", "doomed shell");
   const client = host.client();
   const controller = await createExomuxController({ client });
-  const time = new FakeTime();
+  const pendingTimers = new Map<number, { callback: () => void; delay: number }>();
+  let nextTimerId = 1_000_000;
+  let firedTimers = 0;
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay = 0, ...args: unknown[]) => {
+    const id = nextTimerId++;
+    pendingTimers.set(id, { callback: () => callback(...args), delay: Number(delay) || 0 });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    if (typeof id === "number" && pendingTimers.delete(id)) return;
+    realClearTimeout(id);
+  }) as typeof clearTimeout;
   try {
     const runtime = controller.runtime(session.id)!;
     host.emit(session.id, "first");
@@ -269,9 +281,17 @@ Deno.test("a warning's retirement timer survives its runtime's disposal", async 
     assertEquals(controller.runtime(session.id), undefined);
 
     // The timer fires against the disposed runtime — and must do nothing.
-    time.tick(EXOMUX_WARNING_TTL_MS + 1);
+    for (const [id, entry] of [...pendingTimers]) {
+      if (entry.delay <= EXOMUX_WARNING_TTL_MS + 1) {
+        pendingTimers.delete(id);
+        entry.callback();
+        firedTimers += 1;
+      }
+    }
+    assert(firedTimers >= 1);
   } finally {
-    time.restore();
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
     await controller.dispose();
   }
 });

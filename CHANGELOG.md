@@ -6,6 +6,22 @@ quickly, but the affected entrypoint or module family should be named here.
 
 ## Unreleased
 
+- Anchored terminal copy-mode backscroll and eliminated `agy` resize scroll storms across core `exotui` and `exomux`:
+  - `TerminalScreenController` adds O(1) scrollback ring eviction (`scrollbackEvictedRows`, `scrollbackClearedCount`),
+    post-reflow row mapping (`reflowGeneration`, `mapRowFromLastReflow`), `synchronizedOutput`, zero-allocation CSI SGR
+    and printable-ASCII run fast paths, and fixed the year-2026 false negative in
+    `chunkMayLeaveSynchronizedOutputOpen()` (~13.5x faster on multi-megabyte full-history redraws alongside
+    `TerminalModeTracker`, `parseTerminalControlSequence`, and Exomux native base64 framing).
+  - `TerminalScrollbackController` pins copy-mode offsets and selections while output streams past `scrollbackLimit` and
+    adds `resizeAnchor` (`"top" | "center" | "live"`, `TerminalScrollbackResizeAnchor`), `prepareResize()`, and
+    `isOutputHeld` so scrolled-back terminals keep the middle visible line centered across height changes, width
+    reflows, and resize-triggered `CSI 3 J` redraws.
+  - `TerminalSynchronizedOutputController` adds `maxHoldMs`, `captureRows`, `holdFrame()`, and opt-in
+    `clearBurstQuietMs` to coalesce unsynchronized `CSI 3 J` redraw bursts for legacy sessions without `DECRQM ?2026`.
+  - Exomux defers child PTY resizes during interactive border/separator drags (fixing a `SignalRecursiveUpdateError`
+    during drag resize), switches outer-terminal resize debounce to pure trailing debounce, skips truncated-attach
+    resize wiggles on populated main-screen sessions, keeps copy-mode centered on resize, and holds both synchronized
+    and unsynchronized full-history redraw bursts without mid-transcript scroll storms.
 - Fixed `createAnyMotionTracking.setEnabled(false)` disabling all host mouse reporting in xterm-family terminals when
   low-bandwidth mode stepped down from `DECSET 1003` mid-session: mid-session disable now re-asserts button-drag + SGR
   tracking (`\x1b[?1002h\x1b[?1006h`), while `dispose()` still sends bare `\x1b[?1003l`.
