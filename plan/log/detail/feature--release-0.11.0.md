@@ -33,3 +33,12 @@ Following the repository's minor-release cadence (`0.8.0/0.4.0` -> `0.9.0/0.5.0`
 - Tag: `v0.11.0` (triggers GitHub release, 4-OS Exomux binary builds, and `@ubernaut/exomux@0.7.0` npm publication;
   pushing `main` triggers JSR publication of both `@ubernaut/exotui@0.11.0` and `@ubernaut/exomux@0.7.0` plus GitHub
   Pages deployment of Exowebtui).
+
+### Gate result
+
+- `deno task health` exited `0` on `f0501055` (53/53 gates: root `4,212 passed / 42 steps / 8 ignored`, exomux
+  `606 passed`, web `68 passed`, workers `54 passed`, 0 failures).
+- `deno task release-check -- --clean` exited `0` (`@ubernaut/exotui@0.11.0`, clean tree).
+- `cd packages/exomux && deno publish --dry-run` exited `0` (`@ubernaut/exomux@0.7.0`, clean tree).
+- `npm test --prefix packages/exomux-npm` exited `0` (`14/14 passed`).
+- `packages/exomux/deno.lock` links entries updated from `0.10.1` to `0.11.0` and committed prior to the clean run.
