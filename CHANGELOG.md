@@ -6,6 +6,39 @@ quickly, but the affected entrypoint or module family should be named here.
 
 ## Unreleased
 
+## exotui 0.12.0 / exomux 0.8.0 — 2026-12-30
+
+- Added core `exotui` runtime, input, and clipboard primitives:
+  - `RuntimeHost.readLink` and `RuntimeHost.readLinkSync` (`src/runtime/host_types.ts`, `src/runtime/bun_host.ts`).
+  - Optional `pid?: number` on `TerminalSessionHandleInspection` (`src/runtime/terminal_backend.ts`, populated by
+    `src/runtime/pty_backend.ts` and `src/runtime/bun_pty_backend.ts`).
+  - Exported `hasOpenBracketedPaste`, raised read buffer to `16_384` bytes, extended open bracketed-paste deadline to
+    `5_000` ms, and bounded pending paste payloads at `512 KiB` with `inOverflowPaste` streaming so oversized
+    unterminated pastes never leak trailing bytes as raw keypresses (`src/input_reader/mod.ts`).
+  - Added `WriteLocalHostClipboardOptions` and `writeLocalHostClipboard` (`pbcopy`, `wl-copy`, `xclip`, `xsel`,
+    PowerShell) with write-error cleanup, plus Linux `wl-paste` UTF-8 fallback and `xsel` reads
+    (`src/runtime/host_desktop.ts`).
+- Added Exomux terminal session persistence and automatic multi-provider agent resume:
+  - Persists daemon terminal state atomically (`0600`) to `terminals.json` (with `.bak`) periodically, on debounced
+    lifecycle changes, and before terminating PTYs on shutdown/reboot without changing `ExomuxSessionDescriptor`'s
+    strict wire shape.
+  - Both `persistSessions` and `autoResumeAgents` default to on in Settings; adds `--fresh`/`--no-restore`, `--memory`,
+    and `--delete-session <name>`, keeps stopped named sessions with saved terminals listed as `saved`, and resurrects
+    them via `-a <name>` or the Sessions panel with `layout.json` session-ID remapping.
+  - Detects active foreground CLI agents via Linux `/proc` or POSIX `ps`, open session FDs, and dynamic read-only SQLite
+    (`node:sqlite` on Deno / `bun:sqlite` on Bun) with built-in support for `codex`, `agy`, `claude`, `grok`, `hermes`,
+    `gemini`, `opencode`, `aider`, `amp`, `qwen`, `goose`, and `pi`, plus `customAgentProviders` in `exomux.json`.
+    Resumed agents launch through an argv-only POSIX `exomux-resume` shell wrapper that drops back into
+    `$EXOMUX_RESTORE_SHELL` on exit or failure.
+- Fixed Exomux copy/paste bugs:
+  - Preserved selection across right-click context menu hover/open (fixing Copy turning into Paste), resolved a
+    `pasteFromClipboardToSession` barrier self-deadlock by writing chunks directly via `controller.writeSession(...)`
+    inside the `operationQueue` barrier, added short-write / `WouldBlock` retries for OSC 52, wrote to the local OS
+    clipboard on TTYs, added an internal clipboard register fallback, added DECSET 2004-aware paste encoding, added
+    `Ctrl+Shift+V` and `Alt`/`Shift`+right-click override, routed pastes into open text-input modals, and snapshotted
+    `syncOutput.snapshot?.cells` during DECSET 2026 updates (clearing synthetic wrap/split wide glyphs on cropped right
+    edges).
+
 ## exotui 0.11.0 / exomux 0.7.0 — 2026-12-08
 
 - Anchored terminal copy-mode backscroll and eliminated `agy` resize scroll storms across core `exotui` and `exomux`:
