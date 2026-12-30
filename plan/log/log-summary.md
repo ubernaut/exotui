@@ -3,6 +3,16 @@
 The narrative history. Read this to see where things stand; the branch logs under `detail/` have the decisions, dead
 ends, and repro details behind it. Newest first.
 
+## December 30 release 0.12.0 / exomux 0.8.0
+
+`feature/release-0.12.0`: exotui `0.12.0` and exomux `0.8.0` (`v0.12.0`), shipping
+`feature/session-persistence-and-clipboard` (`60ced991`): Exomux terminal session persistence with automatic
+multi-provider agent resume (`codex`, `agy`, `claude`, `grok`, `hermes`, etc. plus `customAgentProviders`), core
+`readLink`/PTY PID/bracketed-paste/local clipboard write primitives, and Exomux copy/paste fixes (right-click selection
+preservation, barrier deadlock fix, OSC 52 retries, DECSET 2004 framing, internal fallback, `Ctrl+Shift+V`,
+`Alt`/`Shift`+right-click, modal paste, and DECSET 2026 selection snapshots). See
+`log/detail/feature--release-0.12.0.md`.
+
 ## December 30 Exomux session persistence, automatic agent resume, and copy/paste fixes
 
 `feature/session-persistence-and-clipboard`: added automatic terminal session persistence (`terminals.json` + `.bak`,
