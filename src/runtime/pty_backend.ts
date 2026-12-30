@@ -329,6 +329,7 @@ class SigmaPtySessionHandle implements TerminalSessionHandle {
     const result: TerminalSessionHandleInspection = {
       id: this.id,
       backendId: this.backendId,
+      ...(this.#processIdentity ? { pid: this.#processIdentity.pid } : {}),
       pty: true,
       commandLine: formatProcessCommandLine(this.command),
       status: this.#status,

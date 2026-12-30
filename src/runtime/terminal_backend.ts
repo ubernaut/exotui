@@ -52,6 +52,8 @@ export interface TerminalDetachedSession {
 export interface TerminalSessionHandleInspection {
   id: string;
   backendId: string;
+  /** OS process ID of the spawned terminal leader, when exposed by the backend. */
+  pid?: number;
   pty?: boolean;
   title?: string;
   commandLine: string;

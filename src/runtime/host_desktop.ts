@@ -3,6 +3,7 @@ import { runtimeHost } from "./host.ts";
 import { normalizeTerminalLink } from "./terminal_links.ts";
 
 const DEFAULT_MAX_CLIPBOARD_BYTES = 65_524;
+const DEFAULT_MAX_CLIPBOARD_WRITE_BYTES = 100_000;
 const DEFAULT_CLIPBOARD_TIMEOUT_MS = 750;
 
 /** Options for reading bounded UTF-8 text from the local operating system clipboard. */
@@ -13,9 +14,17 @@ export interface ReadLocalHostClipboardOptions {
   readonly timeoutMs?: number;
 }
 
+/** Options for writing bounded UTF-8 text to the local operating system clipboard. */
+export interface WriteLocalHostClipboardOptions {
+  /** Maximum accepted UTF-8 payload size in bytes (default 100,000). */
+  readonly maxBytes?: number;
+  /** Per-command timeout in milliseconds (default 750). */
+  readonly timeoutMs?: number;
+}
+
 /**
  * Reads bounded UTF-8 text from the local host OS clipboard (`pbpaste`,
- * `powershell.exe`, `wl-paste`, or `xclip`). Returns `undefined` when no
+ * `powershell.exe`, `wl-paste`, `xclip`, or `xsel`). Returns `undefined` when no
  * adapter succeeds, the read times out, or the payload exceeds `maxBytes`.
  */
 export async function readLocalHostClipboard(
@@ -34,8 +43,14 @@ export async function readLocalHostClipboard(
     ]]);
   }
   if (runtimeHost.build.os === "linux") {
-    if (runtimeHost.env.get("WAYLAND_DISPLAY")) commands.push(["wl-paste", ["--no-newline", "--type", "text"]]);
-    if (runtimeHost.env.get("DISPLAY")) commands.push(["xclip", ["-selection", "clipboard", "-out"]]);
+    if (runtimeHost.env.get("WAYLAND_DISPLAY")) {
+      commands.push(["wl-paste", ["--no-newline", "--type", "text/plain;charset=utf-8"]]);
+      commands.push(["wl-paste", ["--no-newline"]]);
+    }
+    if (runtimeHost.env.get("DISPLAY")) {
+      commands.push(["xclip", ["-selection", "clipboard", "-out"]]);
+      commands.push(["xsel", ["--clipboard", "--output"]]);
+    }
   }
   for (const [command, args] of commands) {
     try {
@@ -67,6 +82,64 @@ export async function readLocalHostClipboard(
     }
   }
   return undefined;
+}
+
+/**
+ * Writes bounded UTF-8 text to the local host OS clipboard (`pbcopy`,
+ * `powershell.exe`, `wl-copy`, `xclip`, or `xsel`). Keeps stdout/stderr closed
+ * so clipboard-owning helpers never block waiting on inherited pipes.
+ */
+export async function writeLocalHostClipboard(
+  text: string,
+  options: WriteLocalHostClipboardOptions = {},
+): Promise<boolean> {
+  const maxBytes = Math.max(0, Math.floor(options.maxBytes ?? DEFAULT_MAX_CLIPBOARD_WRITE_BYTES));
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.byteLength > maxBytes) return false;
+  const timeoutMs = Math.max(50, Math.floor(options.timeoutMs ?? DEFAULT_CLIPBOARD_TIMEOUT_MS));
+  const commands: [string, string[]][] = [];
+  if (runtimeHost.build.os === "darwin") commands.push(["pbcopy", []]);
+  if (runtimeHost.build.os === "windows") {
+    commands.push(["powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+    ]]);
+  }
+  if (runtimeHost.build.os === "linux") {
+    if (runtimeHost.env.get("WAYLAND_DISPLAY")) commands.push(["wl-copy", []]);
+    if (runtimeHost.env.get("DISPLAY")) {
+      commands.push(["xclip", ["-selection", "clipboard", "-in"]]);
+      commands.push(["xsel", ["--clipboard", "--input"]]);
+    }
+  }
+  for (const [command, args] of commands) {
+    try {
+      const child = new runtimeHost.Command(command, {
+        args,
+        stdin: "piped",
+        stdout: "null",
+        stderr: "null",
+        signal: AbortSignal.timeout(timeoutMs),
+      }).spawn();
+      const writer = child.stdin.getWriter();
+      try {
+        await writer.write(bytes);
+        await writer.close();
+      } catch (error) {
+        await writer.abort(error).catch(() => undefined);
+        await child.status.catch(() => undefined);
+        throw error;
+      } finally {
+        writer.releaseLock();
+      }
+      if ((await child.status).success) return true;
+    } catch {
+      // Missing helper, unsupported display, or denied access; try the next adapter.
+    }
+  }
+  return false;
 }
 
 /**

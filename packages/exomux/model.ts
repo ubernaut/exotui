@@ -617,6 +617,10 @@ export interface ExomuxGlobalSettings {
   readonly debugLogging: boolean;
   /** Pace of window-transition animations; "off" disables them (039). */
   readonly animationSpeed: SurfaceAnimationSpeed;
+  /** Persist live terminals and restore them across reboot or daemon termination. */
+  readonly persistSessions: boolean;
+  /** Automatically resume detected agent CLI sessions (codex, agy, claude, grok, hermes, etc.). */
+  readonly autoResumeAgents: boolean;
   /** Effect played when a window closes ("random" picks per event). */
   readonly animationClose: SurfaceAnimationChoice;
   /** Effect played when a window minimizes to the taskbar. */
@@ -684,6 +688,20 @@ export const EXOMUX_GLOBAL_SETTING_SPECS: readonly ExomuxGlobalSettingSpec[] = O
     detail: "Auto adapts to slow/SSH links; On flattens effects, caps FPS, and compresses ANSI.",
     values: Object.freeze([...EXOMUX_LOW_BANDWIDTH_MODES]),
     format: (value: ExomuxSettingValue) => value === "auto" ? "Auto" : value === "on" ? "On" : "Off",
+  }),
+  Object.freeze({
+    id: "persistSessions" as const,
+    label: "Persist sessions",
+    detail: "Save live terminals and restore them after daemon termination or reboot.",
+    values: Object.freeze([true, false]),
+    format: onOff,
+  }),
+  Object.freeze({
+    id: "autoResumeAgents" as const,
+    label: "Auto-resume agents",
+    detail: "Automatically resume codex, agy, claude, grok, hermes, and custom agents on restore.",
+    values: Object.freeze([true, false]),
+    format: onOff,
   }),
   Object.freeze({
     id: "opacity" as const,
@@ -780,6 +798,9 @@ export function defaultExomuxGlobalSettings(): ExomuxGlobalSettings {
     debugLogging: false,
     // Animated window transitions ship on at a comfortable pace (039).
     animationSpeed: "normal" as const,
+    // Session persistence and automatic agent resume ship on by default.
+    persistSessions: true,
+    autoResumeAgents: true,
     animationClose: "disintegrate" as const,
     // Minimize/restore fly to and from the window's taskbar button.
     animationMinimize: "fly" as const,

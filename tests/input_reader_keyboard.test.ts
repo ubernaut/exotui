@@ -1,6 +1,11 @@
 import { assertEquals } from "./deps.ts";
 import { EventEmitter } from "../src/event_emitter.ts";
-import { decodeBuffer, emitInputEvents, type InputEventRecord } from "../src/input_reader/mod.ts";
+import {
+  decodeBuffer,
+  emitInputEvents,
+  hasOpenBracketedPaste,
+  type InputEventRecord,
+} from "../src/input_reader/mod.ts";
 import type { InputEvent, KeyPressEvent } from "../src/input_reader/types.ts";
 import type { Stdin } from "../src/types.ts";
 
@@ -397,4 +402,77 @@ Deno.test("kitty and modifyOtherKeys reports decode to the legacy key names", ()
   assertEquals(pick("\x1b[97:65;6:1u"), { key: "a", shift: true, meta: false, ctrl: true });
   assertEquals(pick("\x1b[27;2;13~"), { key: "return", shift: true, meta: false, ctrl: false });
   assertEquals(pick("\x1b[27;6;122~"), { key: "z", shift: true, meta: false, ctrl: true });
+});
+
+Deno.test("emitInputEvents keeps chunked delayed bracketed pastes intact", async () => {
+  const body = "line one\n" + "x".repeat(4_096) + "\nline two";
+  const full = `\x1b[200~${body}\x1b[201~`;
+  const chunks = [
+    encoder.encode(full.slice(0, 1200)),
+    encoder.encode(full.slice(1200, 3000)),
+    encoder.encode(full.slice(3000)),
+  ];
+  let index = 0;
+  const stdin = {
+    async read(buffer: Uint8Array) {
+      if (index >= chunks.length) return null;
+      // Delay past ESCAPE_FLUSH_MS (40ms) to prove open pastes do not split into keypresses.
+      if (index > 0) await new Promise((resolve) => setTimeout(resolve, 65));
+      const chunk = chunks[index++]!;
+      buffer.set(chunk);
+      return chunk.length;
+    },
+    setRaw() {},
+  } as unknown as Stdin;
+  const emitter = new EventEmitter<InputEventRecord>();
+  const pastes: string[] = [];
+  const keys: string[] = [];
+  emitter.on("paste", (event) => {
+    pastes.push(event.text);
+  });
+  emitter.on("keyPress", (event) => {
+    keys.push(event.key);
+  });
+
+  await emitInputEvents(stdin, emitter, 0);
+
+  assertEquals(keys, []);
+  assertEquals(pastes, [body]);
+});
+
+Deno.test("emitInputEvents flushes lone ESC promptly and bounds unterminated bracketed pastes", async () => {
+  assertEquals(hasOpenBracketedPaste(encoder.encode("\x1b[200~partial")), true);
+  assertEquals(hasOpenBracketedPaste(encoder.encode("\x1b[200~done\x1b[201~")), false);
+  assertEquals(hasOpenBracketedPaste(encoder.encode("\x1b")), false);
+
+  // Oversized unterminated paste (> 512 KB) flushes as a PasteEvent instead of hanging or decoding as a key.
+  const huge = new Uint8Array(520 * 1024);
+  const start = encoder.encode("\x1b[200~");
+  huge.set(start, 0);
+  huge.fill(0x61, start.length);
+  let offset = 0;
+  const stdin = {
+    read(buffer: Uint8Array) {
+      if (offset >= huge.length) return Promise.resolve(null);
+      const take = Math.min(buffer.length, huge.length - offset);
+      buffer.set(huge.subarray(offset, offset + take));
+      offset += take;
+      return Promise.resolve(take);
+    },
+    setRaw() {},
+  } as unknown as Stdin;
+  const emitter = new EventEmitter<InputEventRecord>();
+  const pastes: number[] = [];
+  const keys: string[] = [];
+  emitter.on("paste", (event) => {
+    pastes.push(event.text.length);
+  });
+  emitter.on("keyPress", (event) => {
+    keys.push(event.key);
+  });
+
+  await emitInputEvents(stdin, emitter, 0);
+
+  assertEquals(keys, []);
+  assertEquals(pastes.reduce((sum, n) => sum + n, 0), huge.length - start.length);
 });

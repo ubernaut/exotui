@@ -32,7 +32,12 @@ import {
 import { themeDocumentId, ThemeEditorController, type ThemeLibrary } from "@ubernaut/exotui";
 import { renameThemeDocument } from "@ubernaut/exotui/theme";
 import { openExomuxLocalLink } from "./open_link.ts";
-import { readExomuxLocalClipboard, sanitizeExomuxClipboard } from "./clipboard.ts";
+import {
+  isExomuxRemoteTerminalSession,
+  readExomuxLocalClipboard,
+  sanitizeExomuxClipboard,
+  writeExomuxLocalClipboard,
+} from "./clipboard.ts";
 import type { ThemeDocument } from "@ubernaut/exotui/theme";
 import { exomuxThemeDocument, exomuxThemeSpecFromDocument } from "./theme_documents.ts";
 import {
@@ -677,7 +682,7 @@ export interface ExomuxPreferences {
 /** One probed exomux session as the sessions panel lists it (UX-006). */
 export interface ExomuxHostSessionProbe {
   readonly name: string;
-  readonly state: "attachable" | "unresponsive" | "stopped";
+  readonly state: "attachable" | "unresponsive" | "saved" | "stopped";
   readonly upMs?: number;
   readonly terminals: readonly { readonly title: string; readonly running: boolean }[];
 }
@@ -685,7 +690,7 @@ export interface ExomuxHostSessionProbe {
 /** One host-session row derived for the panel. */
 export interface ExomuxHostSessionRow {
   readonly name: string;
-  readonly state: "attachable" | "unresponsive" | "stopped";
+  readonly state: "attachable" | "unresponsive" | "saved" | "stopped";
   readonly upMs?: number;
   readonly terminalCount: number;
   readonly current: boolean;
@@ -697,6 +702,8 @@ export interface ExomuxControllerOptions {
   readonly openLink?: (url: string) => Promise<void>;
   /** Reads the viewer's clipboard for an explicit Paste command. */
   readonly readClipboard?: () => Promise<string | undefined>;
+  /** Writes copied text to the viewer's local OS clipboard (best-effort alongside OSC 52). */
+  readonly writeClipboard?: (text: string) => Promise<boolean>;
   readonly initialSessions?: readonly ExomuxSessionSummary[];
   readonly store?: AsyncStore<unknown>;
   readonly storageKey?: string;
@@ -876,12 +883,14 @@ export class ExomuxController {
     | undefined
   >(undefined);
   #clipboardNonce = 0;
+  #lastCopiedText?: string;
   readonly #terminalClipboard = (sessionId: string, write: TerminalClipboardWrite): void => {
     if (this.#disposed) return;
     const runtime = this.#runtimes.get(sessionId);
     // Only forward live OSC 52 writes from an attached session; historical writes
     // replayed from the daemon ring must never overwrite the user's clipboard.
     if (!runtime || !runtime.attached.peek()) return;
+    this.#recordCopiedText(write.text);
     this.clipboardCopy.value = { text: write.text, selection: write.selection, nonce: ++this.#clipboardNonce };
   };
   readonly #networkProbeRunner: TailnetCommandRunner;
@@ -964,6 +973,7 @@ export class ExomuxController {
   readonly #defaultCommand: string;
   readonly #openLink: (url: string) => Promise<void>;
   readonly #readClipboard: () => Promise<string | undefined>;
+  readonly #writeClipboard?: (text: string) => Promise<boolean>;
   /** Whether kitty graphics from children are relayed to the host terminal. */
   readonly #graphicsPassthrough: boolean;
   /**
@@ -1075,6 +1085,8 @@ export class ExomuxController {
     this.#defaultCommand = options.defaultCommand ?? defaultExomuxShell();
     this.#openLink = options.openLink ?? openExomuxLocalLink;
     this.#readClipboard = options.readClipboard ?? readExomuxLocalClipboard;
+    this.#writeClipboard = options.writeClipboard ??
+      (!isExomuxRemoteTerminalSession() && runtimeHost.stdout.isTerminal() ? writeExomuxLocalClipboard : undefined);
     this.#graphicsPassthrough = options.graphicsPassthrough ?? false;
     this.#hostCellPixels = options.hostCellPixels;
     this.#defaultArgs = options.defaultArgs ? [...options.defaultArgs] : undefined;
@@ -2331,6 +2343,7 @@ export class ExomuxController {
     if (this.#disposed) return;
     const bounded = text.slice(0, 1024);
     if (!bounded) return;
+    this.#recordCopiedText(bounded);
     this.clipboardCopy.value = { text: bounded, nonce: ++this.#clipboardNonce };
     this.status.value = `Copied ${label}: ${bounded}`;
   }
@@ -2356,18 +2369,48 @@ export class ExomuxController {
       this.status.value = "Selection exceeds the 100 KB clipboard limit; select a smaller region.";
       return;
     }
+    this.#recordCopiedText(text);
     this.clipboardCopy.value = { text, nonce: ++this.#clipboardNonce };
     this.status.value = "Selection sent to terminal clipboard · Escape clears selection";
   }
 
-  /** Reads bounded plain text after a user requests Paste. */
-  async readClipboard(): Promise<string | undefined> {
+  /** Writes copied text to the local OS clipboard adapter when configured. */
+  async writeLocalClipboard(text: string): Promise<boolean> {
+    if (this.#disposed || !text || !this.#writeClipboard) return false;
+    try {
+      return await this.#writeClipboard(text);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Reads bounded plain text from the OS clipboard, falling back to Exomux's internal copy register. */
+  async readClipboardWithSource(): Promise<{ readonly text: string; readonly source: "os" | "internal" } | undefined> {
     try {
       const text = await this.#readClipboard();
-      return text === undefined ? undefined : sanitizeExomuxClipboard(text);
+      if (text !== undefined) {
+        const sanitized = sanitizeExomuxClipboard(text);
+        return sanitized === undefined ? undefined : { text: sanitized, source: "os" };
+      }
     } catch {
-      return undefined;
+      // Fall through to internal register when OS clipboard helper fails.
     }
+    if (this.#lastCopiedText !== undefined) {
+      const sanitized = sanitizeExomuxClipboard(this.#lastCopiedText);
+      if (sanitized !== undefined) return { text: sanitized, source: "internal" };
+    }
+    return undefined;
+  }
+
+  /** Reads bounded plain text after a user requests Paste. */
+  async readClipboard(): Promise<string | undefined> {
+    return (await this.readClipboardWithSource())?.text;
+  }
+
+  #recordCopiedText(text: string): void {
+    if (!text) return;
+    const sanitized = sanitizeExomuxClipboard(text);
+    if (sanitized !== undefined) this.#lastCopiedText = sanitized;
   }
 
   /** Starts (or restarts) the network panel's fuzzy filter. */
@@ -3069,7 +3112,7 @@ export class ExomuxController {
       return false;
     }
     const row = this.hostSessions.peek().find((candidate) => candidate.name === name);
-    if (row && row.state !== "attachable") {
+    if (row && row.state !== "attachable" && row.state !== "saved") {
       this.status.value = `Session "${name}" is ${row.state}; it cannot be attached.`;
       return false;
     }

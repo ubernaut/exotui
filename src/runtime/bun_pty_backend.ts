@@ -292,6 +292,7 @@ class BunPtySession implements TerminalSessionHandle {
     return {
       id: this.id,
       backendId: this.backendId,
+      pid: this.#process.pid,
       pty: true,
       commandLine: formatProcessCommandLine(this.command),
       status: this.#status,

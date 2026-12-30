@@ -3,6 +3,21 @@
 The narrative history. Read this to see where things stand; the branch logs under `detail/` have the decisions, dead
 ends, and repro details behind it. Newest first.
 
+## December 30 Exomux session persistence, automatic agent resume, and copy/paste fixes
+
+`feature/session-persistence-and-clipboard`: added automatic terminal session persistence (`terminals.json` + `.bak`,
+atomic `0600`, flushed periodically, on debounced lifecycle events, and before killing PTYs on shutdown/reboot) without
+changing the strict `ExomuxSessionDescriptor` wire shape. Added built-in multi-provider agent resume detection (`codex`,
+`agy`, `claude`, `grok`, `hermes`, `gemini`, `opencode`, `aider`, `amp`, `qwen`, `goose`, `pi`) plus
+`customAgentProviders` in `exomux.json`, argv-only `exomux-resume` shell wrapper fallback, `"saved"` session recovery
+via `-a <name>` and the Sessions panel, `--fresh`/`--no-restore` and `--delete-session <name>`, and dynamic read-only
+SQLite (`node:sqlite` / `bun:sqlite`). Fixed copy/paste bugs across core and Exomux: chunked/overflow bracketed-paste
+handling in `src/input_reader/mod.ts`, local OS clipboard writes + `xsel` reads in `src/runtime/host_desktop.ts`,
+right-click selection preservation and `pasteFromClipboardToSession` barrier deadlock in `packages/exomux/app.ts`,
+short-write / `WouldBlock` retries for OSC 52, DECSET 2004-aware paste encoding, internal clipboard fallback,
+`Ctrl+Shift+V`, `Alt`/`Shift`+right-click override, modal text-input paste, and DECSET 2026 sync-output selection
+snapshots. See `log/detail/feature--session-persistence-and-clipboard.md`.
+
 ## December 8 release 0.11.0 / exomux 0.7.0
 
 `feature/release-0.11.0`: exotui `0.11.0` and exomux `0.7.0` (`v0.11.0`), shipping all work merged since `v0.10.1`:

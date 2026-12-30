@@ -59,6 +59,12 @@ import {
 } from "./ghostty.ts";
 import { type ExomuxHostServer, serveExomuxHost } from "./host.ts";
 import { isExomuxAuthToken } from "./protocol.ts";
+import {
+  readExomuxTerminalsSnapshot,
+  removeExomuxTerminalsSnapshot,
+  resolveExomuxTerminalsPath,
+  restorePersistedExomuxTerminals,
+} from "./session_persistence.ts";
 
 /** Deliberately small launcher/daemon CLI surface. */
 export interface ExomuxShowcaseLaunchOptions {
@@ -68,8 +74,10 @@ export interface ExomuxShowcaseLaunchOptions {
   readonly layoutPath?: string;
   readonly configDirectory?: string;
   readonly persistLayout: boolean;
+  readonly fresh: boolean;
   readonly listSessions: boolean;
   readonly attachSession?: string;
+  readonly deleteSession?: string;
   readonly newSession: boolean;
   readonly newSessionName?: string;
   readonly showHelp: boolean;
@@ -82,19 +90,23 @@ export const EXOMUX_HELP_TEXT = `Exomux — a terminal multiplexer with a detach
 Usage: exomux [options]
 
 Session options:
-  (none)               Attach to the single live session, or create "main"
-  -a, --attach <name>  Attach to a named session; never launches a host
+  (none)               Attach to the single live session, restore a single saved one, or create "main"
+  -a, --attach <name>  Attach to a named session (restores it if saved); never creates a blank session
   -n, --new-session [name]
                        Create a new session (numeric name generated if omitted)
-  --list-sessions      List every session with state, uptime, and terminals
+  --list-sessions      List every live and saved session with state, uptime, and terminals
+  --delete-session <name>
+                       Delete a saved (non-running) session and its persisted state
+  --fresh, --no-restore
+                       Skip restoring saved terminals for this launch and clear its snapshot
 
 Config options:
   --reset-config       Reset saved settings to safe defaults and exit
   --config-dir=<path>  Use a config directory other than ~/.config/exomux
 
 Other options:
-  --memory             Do not persist this session's window layout
-  --persist            Persist the window layout (the default)
+  --memory             Do not persist this session's window layout or terminals
+  --persist            Persist the window layout and terminals (the default)
   -h, --help           Show this help and exit
 
 Config and wallpapers live in ~/.config/exomux (exomux.json, images/).
@@ -108,8 +120,10 @@ export function parseExomuxShowcaseArgs(args: readonly string[]): ExomuxShowcase
   let descriptorPath: string | undefined;
   let layoutPath: string | undefined;
   let persistLayout = true;
+  let fresh = false;
   let listSessions = false;
   let attachSession: string | undefined;
+  let deleteSession: string | undefined;
   let newSession = false;
   let newSessionName: string | undefined;
   let configDirectory: string | undefined;
@@ -123,11 +137,16 @@ export function parseExomuxShowcaseArgs(args: readonly string[]): ExomuxShowcase
     else if (argument.startsWith("--config-dir=")) configDirectory = requiredOption(argument, "--config-dir=");
     else if (argument === "--memory") persistLayout = false;
     else if (argument === "--persist") persistLayout = true;
+    else if (argument === "--fresh" || argument === "--no-restore") fresh = true;
     else if (argument === "--list-sessions") listSessions = true;
     else if (argument === "-a" || argument === "--attach") {
       attachSession = sessionNameValue(args[++index], argument);
     } else if (argument.startsWith("--attach=")) {
       attachSession = sessionNameValue(argument.slice("--attach=".length), "--attach");
+    } else if (argument === "--delete-session") {
+      deleteSession = sessionNameValue(args[++index], argument);
+    } else if (argument.startsWith("--delete-session=")) {
+      deleteSession = sessionNameValue(argument.slice("--delete-session=".length), "--delete-session");
     } else if (argument === "-n" || argument === "--new-session") {
       newSession = true;
       const next = args[index + 1];
@@ -142,8 +161,9 @@ export function parseExomuxShowcaseArgs(args: readonly string[]): ExomuxShowcase
       persistLayout = true;
     } else throw new TypeError(`Unknown Exomux option: ${argument}`);
   }
-  const selections = [listSessions, attachSession !== undefined, newSession].filter(Boolean).length;
-  if (selections > 1) throw new TypeError("Exomux accepts only one of --list-sessions, -a, or -n.");
+  const selections = [listSessions, attachSession !== undefined, deleteSession !== undefined, newSession]
+    .filter(Boolean).length;
+  if (selections > 1) throw new TypeError("Exomux accepts only one of --list-sessions, -a, --delete-session, or -n.");
   if (daemon && selections > 0) throw new TypeError("Exomux --daemon does not combine with session selection.");
   if (descriptorPath && selections > 0) {
     throw new TypeError("Exomux --descriptor pins one host file and does not combine with session selection.");
@@ -151,6 +171,7 @@ export function parseExomuxShowcaseArgs(args: readonly string[]): ExomuxShowcase
   return Object.freeze({
     daemon,
     persistLayout,
+    fresh,
     listSessions,
     newSession,
     showHelp,
@@ -160,6 +181,7 @@ export function parseExomuxShowcaseArgs(args: readonly string[]): ExomuxShowcase
     ...(layoutPath ? { layoutPath } : {}),
     ...(configDirectory ? { configDirectory } : {}),
     ...(attachSession !== undefined ? { attachSession } : {}),
+    ...(deleteSession !== undefined ? { deleteSession } : {}),
     ...(newSessionName !== undefined ? { newSessionName } : {}),
   });
 }
@@ -211,7 +233,13 @@ async function resolveExomuxLaunchTarget(
   stateRoot: string,
 ): Promise<ExomuxLaunchTarget | undefined> {
   if (options.attachSession) {
-    return { ...resolveExomuxSessionPaths(stateRoot, options.attachSession), mode: "attach-only" };
+    const paths = resolveExomuxSessionPaths(stateRoot, options.attachSession);
+    // Upgrade saved (non-running) sessions so `exomux -a <name>` resurrects them after reboot.
+    const saved = options.persistLayout && !options.fresh
+      ? await readExomuxTerminalsSnapshot(paths.terminalsPath).catch(() => undefined)
+      : undefined;
+    const mode: ExomuxConnectMode = saved && saved.terminals.length > 0 ? "attach-or-launch" : "attach-only";
+    return { ...paths, mode };
   }
   if (options.newSession) {
     const existing = await probeExomuxSessions({ stateRoot });
@@ -231,7 +259,16 @@ async function resolveExomuxLaunchTarget(
     console.log('\nSeveral sessions are live; attach with "-a <name>" or create another with "-n".');
     return undefined;
   }
-  const name = live[0]?.name ?? EXOMUX_DEFAULT_SESSION_NAME;
+  if (live.length === 1) {
+    return { ...(await ensureExomuxSessionDirectories(stateRoot, live[0]!.name)), mode: "attach-or-launch" };
+  }
+  const saved = probes.filter((probe) => probe.state === "saved");
+  if (saved.length > 1) {
+    console.log(formatExomuxSessionList(probes));
+    console.log('\nSeveral saved sessions exist; restore one with "-a <name>" or create another with "-n".');
+    return undefined;
+  }
+  const name = saved[0]?.name ?? EXOMUX_DEFAULT_SESSION_NAME;
   return { ...(await ensureExomuxSessionDirectories(stateRoot, name)), mode: "attach-or-launch" };
 }
 
@@ -267,6 +304,26 @@ async function runExomuxClientSession(
     console.log(formatExomuxSessionList(await probeExomuxSessions({ stateRoot })));
     return;
   }
+  if (options.deleteSession) {
+    const probes = await probeExomuxSessions({ stateRoot });
+    const existing = probes.find((probe) => probe.name === options.deleteSession);
+    if (existing && (existing.state === "attachable" || existing.state === "unresponsive")) {
+      console.error(`Cannot delete active session "${options.deleteSession}" (${existing.state}). Terminate it first.`);
+      runtimeHost.exitCode = 1;
+      return;
+    }
+    const paths = resolveExomuxSessionPaths(stateRoot, options.deleteSession);
+    if (options.deleteSession === EXOMUX_DEFAULT_SESSION_NAME) {
+      await removeExomuxTerminalsSnapshot(paths.terminalsPath);
+      await exomuxRemoveIfPresent(paths.layoutPath);
+      await exomuxRemoveIfPresent(`${paths.layoutPath}.bak`);
+    } else {
+      await runtimeHost.remove(paths.stateDirectory, { recursive: true }).catch(() => undefined);
+    }
+    console.log(`Deleted saved session "${options.deleteSession}".`);
+    return;
+  }
+  const config = await loadExomuxConfig(configPath);
   // An explicit descriptor pins one host file and bypasses session discovery.
   const target: ExomuxLaunchTarget | undefined = options.descriptorPath
     ? {
@@ -275,9 +332,14 @@ async function runExomuxClientSession(
       stateDirectory: stateRoot,
       descriptorPath: options.descriptorPath,
       layoutPath: joinPath(stateRoot, "layout.json"),
+      terminalsPath: resolveExomuxTerminalsPath(options.descriptorPath),
     }
     : await resolveExomuxLaunchTarget(options, stateRoot);
   if (!target) return;
+  if (options.fresh) {
+    await removeExomuxTerminalsSnapshot(target.terminalsPath);
+  }
+  const persistSessions = options.persistLayout && config.globalSettings.persistSessions;
   const diagnostics = new DiagnosticsCollector();
   let connection;
   try {
@@ -285,6 +347,7 @@ async function runExomuxClientSession(
       stateDirectory: target.stateDirectory,
       descriptorPath: target.descriptorPath,
       mode: target.mode,
+      persistSessions,
     });
   } catch (error) {
     if (target.mode === "attach-only" && error instanceof ExomuxClientError) {
@@ -304,7 +367,22 @@ async function runExomuxClientSession(
   // A retargetable proxy lets a live rename re-point layout persistence at the
   // renamed session's directory without rebuilding the controller.
   const retargetableStore = new ExomuxRetargetableStore(storage.store);
-  const config = await loadExomuxConfig(configPath);
+  // Restore persisted terminals BEFORE constructing the controller so the
+  // remapped layout.json matches the newly spawned daemon session IDs.
+  let restoredStatus: string | undefined;
+  if (persistSessions && !options.fresh) {
+    const liveSessions = await connection.client.list().catch(() => []);
+    if (liveSessions.length === 0) {
+      const restored = await restorePersistedExomuxTerminals({
+        terminalsPath: target.terminalsPath,
+        client: connection.client,
+        store: retargetableStore,
+        storageKey: "showcase:exomux:workspace",
+        autoResumeAgents: config.globalSettings.autoResumeAgents,
+      });
+      restoredStatus = restored.statusMessage;
+    }
+  }
   // Saved themes live beside the config file. They are registered before the
   // controller reads its preferences, so a desktop that starts on a theme the
   // user edited starts on the edited one.
@@ -440,6 +518,9 @@ async function runExomuxClientSession(
   let connectionStatus = connection.launched
     ? `Started session "${target.name}" · terminals survive UI exit · Ctrl-N ? commands`
     : `Attached to session "${target.name}" · Ctrl-N ? commands`;
+  if (restoredStatus) {
+    connectionStatus += ` · ${restoredStatus}`;
+  }
   if (connection.recovery) {
     connectionStatus += connection.recovery.reason === "unresponsive-host"
       ? ` · replaced unresponsive host pid ${connection.recovery.pid}`
@@ -726,6 +807,10 @@ export async function runExomuxDaemon(options: ExomuxShowcaseLaunchOptions): Pro
     try {
       await writeExomuxHostDescriptor(newDescriptorPath, descriptor);
       if (newDescriptorPath !== descriptorPath) {
+        const oldTerminalsPath = resolveExomuxTerminalsPath(descriptorPath);
+        const newTerminalsPath = resolveExomuxTerminalsPath(newDescriptorPath);
+        await exomuxMoveFileIfPresent(oldTerminalsPath, newTerminalsPath);
+        await exomuxMoveFileIfPresent(`${oldTerminalsPath}.bak`, `${newTerminalsPath}.bak`);
         await removeExomuxHostDescriptor(descriptorPath, descriptor.hostId);
       }
       descriptorPath = newDescriptorPath;
@@ -735,7 +820,27 @@ export async function runExomuxDaemon(options: ExomuxShowcaseLaunchOptions): Pro
     }
   };
 
-  const server = serveExomuxHost({ authToken, relocateDescriptor });
+  let customProviders = undefined;
+  try {
+    const configDir = options.configDirectory ?? defaultExomuxConfigDirectory();
+    const loadedConfig = await loadExomuxConfig(exomuxConfigFilePath(configDir));
+    customProviders = loadedConfig.customAgentProviders;
+  } catch {
+    customProviders = undefined;
+  }
+
+  const server = serveExomuxHost({
+    authToken,
+    relocateDescriptor,
+    ...(options.persistLayout
+      ? {
+        persistence: {
+          snapshotPath: () => resolveExomuxTerminalsPath(descriptorPath),
+          ...(customProviders ? { customProviders } : {}),
+        },
+      }
+      : {}),
+  });
   const address = await server.address;
   descriptor = {
     schemaVersion: 1,
@@ -751,6 +856,7 @@ export async function runExomuxDaemon(options: ExomuxShowcaseLaunchOptions): Pro
     queryArbitration: true,
     // This daemon can restore rotated replays from a bounded shadow screen snapshot.
     screenSnapshot: true,
+    ...(options.persistLayout ? { sessionPersistence: true as const } : {}),
     hostId: server.controller.id,
     url: address.url,
     token: authToken,

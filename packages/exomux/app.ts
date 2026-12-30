@@ -11,6 +11,7 @@ import {
 import { exomuxDocumentSegmentStyle } from "./document_view.ts";
 
 import { ExomuxTerminalSelectionRouter } from "./terminal_selection.ts";
+import { encodeExomuxPasteForChild, extractExomuxPastePayload, sanitizeExomuxClipboard } from "./clipboard.ts";
 
 import { createTerminalApp, type TerminalApp, type TerminalAppOptions } from "@ubernaut/exotui/app";
 import { createSurfaceTransitionAnimator, type SurfaceTransitionOverlay } from "@ubernaut/exotui/app";
@@ -603,7 +604,7 @@ export function exomuxManagerRows(controller: ExomuxController): ExomuxManagerRo
         kind: "host-session",
         name: row.name,
         label: `${row.current ? "· " : ""}${row.name} · ${up} · ${terms}`,
-        attachable: row.state === "attachable",
+        attachable: row.state === "attachable" || row.state === "saved",
         current: row.current,
       });
     }
@@ -1090,7 +1091,30 @@ export function mountExomuxDesktop(
   const writeHostTerminal = (sequence: string): void => {
     try {
       const stdout = app.tui.canvas.stdout as { writeSync?: (bytes: Uint8Array) => number } | undefined;
-      stdout?.writeSync?.(new TextEncoder().encode(sequence));
+      if (!stdout?.writeSync) return;
+      const bytes = new TextEncoder().encode(sequence);
+      let offset = 0;
+      let stalledSince: number | undefined;
+      while (offset < bytes.byteLength) {
+        let written = 0;
+        try {
+          written = stdout.writeSync(offset === 0 ? bytes : bytes.subarray(offset));
+        } catch (error) {
+          const name = (error as { name?: string })?.name;
+          const code = (error as { code?: string })?.code;
+          if (name !== "WouldBlock" && code !== "EAGAIN" && code !== "EWOULDBLOCK") return;
+        }
+        if (written > 0) {
+          offset += written;
+          stalledSince = undefined;
+          continue;
+        }
+        const now = performance.now();
+        stalledSince ??= now;
+        if (now - stalledSince > 250) return;
+        const resume = now + 1;
+        while (performance.now() < resume) { /* wait for tty drain */ }
+      }
     } catch {
       // A closed or non-writable stdout must never take the desktop down.
     }
@@ -1155,6 +1179,7 @@ export function mountExomuxDesktop(
     if (!payload || payload.nonce === lastClipboardNonce) return;
     lastClipboardNonce = payload.nonce;
     writeHostTerminal(terminalClipboardSequence(payload.text, { selection: payload.selection }));
+    void controller.writeLocalClipboard(payload.text).catch(() => false);
   }, subscriptions.signal);
   // Global debug logging (UX-008): while on, console output, exomuxDebugLog
   // calls, uncaught errors, and unhandled rejections all land in one file the
@@ -2323,6 +2348,40 @@ export function mountExomuxDesktop(
     await syncWindows();
   };
 
+  const pasteFromClipboardToSession = async (terminalId: string): Promise<void> => {
+    const runtime = controller.runtime(terminalId);
+    if (!runtime || !runtime.attached.peek() || !runtime.summary.peek().running) return;
+    const clipboard = await controller.readClipboardWithSource();
+    if (
+      disposed || controller.runtime(terminalId) !== runtime || !runtime.attached.peek() ||
+      !runtime.summary.peek().running
+    ) return;
+    if (clipboard === undefined) {
+      controller.status.value = "Clipboard unavailable here; use your host terminal's Paste command.";
+      return;
+    }
+    if (!clipboard.text) return;
+    terminalSelection.clear();
+    snapActiveTerminalToLive();
+    controller.claimTerminalSize(terminalId);
+    if (
+      controller.scpEligibleTarget(terminalId) !== undefined &&
+      exomuxScpCandidatePath(clipboard.text) !== undefined
+    ) {
+      const intercepted = await controller.maybeInterceptScpPaste(clipboard.text);
+      if (intercepted) return;
+    }
+    if (clipboard.source === "internal") {
+      controller.status.value = "Pasted from Exomux clipboard buffer";
+    }
+    const bracketed = runtime.screen.inspect().privateModes.includes(2004);
+    const bytes = encodeExomuxPasteForChild({ text: clipboard.text, buffer: new Uint8Array() }, bracketed);
+    for (let offset = 0; offset < bytes.byteLength && !disposed; offset += EXOMUX_PROTOCOL_LIMITS.inputBytes) {
+      const end = Math.min(bytes.byteLength, offset + EXOMUX_PROTOCOL_LIMITS.inputBytes);
+      await controller.writeSession(terminalId, bytes.subarray(offset, end));
+    }
+  };
+
   const choosePopupItem = (id: ExomuxMenuId): Promise<void> => {
     const cwd = controller.folderMenuPath.peek();
     const terminalId = controller.terminalMenuSessionId.peek();
@@ -2335,17 +2394,7 @@ export function mountExomuxDesktop(
       } else if (id === "terminal-cut") {
         controller.status.value = "Terminal output is read-only; use Copy.";
       } else if (id === "terminal-paste" && runtime?.attached.peek() && runtime.summary.peek().running) {
-        return controller.readClipboard().then(async (text) => {
-          if (disposed || controller.runtime(terminalId) !== runtime || controller.activeRuntime() !== runtime) return;
-          if (text === undefined) {
-            controller.status.value = "Clipboard unavailable here; use your host terminal's Paste command.";
-            return;
-          }
-          if (!text) return;
-          const bracketed = runtime.screen.inspect().privateModes.includes(2004);
-          terminalSelection.clear();
-          await controller.writeSession(terminalId, bracketed ? `\x1b[200~${text}\x1b[201~` : text);
-        });
+        return pasteFromClipboardToSession(terminalId);
       }
       return Promise.resolve();
     }
@@ -2934,7 +2983,14 @@ export function mountExomuxDesktop(
         void controller.confirmScpTransfer(bodyRect.peek());
       } else if (contains(layout.pasteRect, column, row)) {
         const text = controller.cancelScpTransfer(true);
-        if (text) void controller.writeSession(scpRequest.sessionId, new TextEncoder().encode(text));
+        if (text) {
+          const runtime = controller.runtime(scpRequest.sessionId);
+          const bracketed = runtime?.screen.inspect().privateModes.includes(2004) ?? false;
+          void enqueueRaw(
+            encodeExomuxPasteForChild({ text, buffer: new Uint8Array() }, bracketed),
+            scpRequest.sessionId,
+          );
+        }
       } else if (contains(layout.cancelRect, column, row)) {
         controller.cancelScpTransfer(false);
       }
@@ -3031,14 +3087,14 @@ export function mountExomuxDesktop(
     return true;
   };
 
-  const openTerminalContextAt = (column: number, row: number): boolean => {
+  const openTerminalContextAt = (column: number, row: number, forceLocal = false): boolean => {
     const projection = windowProjection.peek();
     const window = clientWindowAt(projection, column, row);
     const sessionId = window && exomuxSessionIdFromWindow(window.id);
     const runtime = sessionId ? controller.runtime(sessionId) : undefined;
     if (!window || !sessionId || !runtime) return false;
     if (
-      !runtime.selection.selectedText() && runtime.scrollback.mode === "live" &&
+      !forceLocal && !runtime.selection.selectedText() && runtime.scrollback.mode === "live" &&
       controller.windowSettingsFor(sessionId).mouseReporting &&
       terminalMouseRoutingFromPrivateModes(runtime.screen.inspect().privateModes).mouseTracking !== "none"
     ) return false;
@@ -3088,7 +3144,7 @@ export function mountExomuxDesktop(
     ) return true;
     if (
       !terminalMouse.hasLegacyCapture && !event.drag && !event.release && event.button === 2 &&
-      openTerminalContextAt(event.x, event.y)
+      openTerminalContextAt(event.x, event.y, event.shift || event.meta)
     ) return true;
     if (
       !terminalMouse.hasLegacyCapture && terminalSelection.route(
@@ -3100,7 +3156,12 @@ export function mountExomuxDesktop(
         event.shift || event.meta,
         windowProjection.peek(),
       )
-    ) return true;
+    ) {
+      if (!event.drag && !event.release && event.button === 0) {
+        controller.syncTerminalGeometry(windowProjection.peek(), true);
+      }
+      return true;
+    }
 
     // The start and quit buttons hit-test on the WARPED cell here rather than
     // through raw-rect router targets, so the distorted top corners stay
@@ -3369,7 +3430,11 @@ export function mountExomuxDesktop(
     const selectionPoint = event.coordinates.cell;
     if (
       event.device === "mouse" && event.kind === "down" && event.button === 2 && selectionPoint &&
-      openTerminalContextAt(selectionPoint.x, selectionPoint.y)
+      openTerminalContextAt(
+        selectionPoint.x,
+        selectionPoint.y,
+        event.modifiers.shift || event.modifiers.alt || event.modifiers.meta,
+      )
     ) return true;
     if (
       event.device === "mouse" && event.kind === "down" && event.button === 0 && event.modifiers.ctrl &&
@@ -3388,7 +3453,10 @@ export function mountExomuxDesktop(
         projection,
         event.timestamp,
       )
-    ) return true;
+    ) {
+      if (event.kind === "down" && event.button === 0) controller.syncTerminalGeometry(projection, true);
+      return true;
+    }
     if (event.kind === "cancel") terminalSelection.clear();
     if (event.kind === "wheel") terminalSelection.clear();
     const hostInspection = controller.windowHost.inspect();
@@ -3538,7 +3606,14 @@ export function mountExomuxDesktop(
         } else if (target.action === "paste-scp" && controller.pendingScp.peek()) {
           const scpRequest = controller.pendingScp.peek()!;
           const text = controller.cancelScpTransfer(true);
-          if (text) void controller.writeSession(scpRequest.sessionId, new TextEncoder().encode(text));
+          if (text) {
+            const runtime = controller.runtime(scpRequest.sessionId);
+            const bracketed = runtime?.screen.inspect().privateModes.includes(2004) ?? false;
+            void enqueueRaw(
+              encodeExomuxPasteForChild({ text, buffer: new Uint8Array() }, bracketed),
+              scpRequest.sessionId,
+            );
+          }
         } else if (target.action === "cancel-scp" && controller.pendingScp.peek()) {
           controller.cancelScpTransfer(false);
         }
@@ -3828,7 +3903,7 @@ export function mountExomuxDesktop(
   // through the pincushion first so both the cursor and the modal hit-test act on
   // the cell the user visually points at.
   const modalTrackPointer = (event: MousePressEvent): MousePressEvent => {
-    terminalSelection.clear();
+    if (controller.terminalMenuSessionId.peek() === undefined) terminalSelection.clear();
     setPointerOverLink(false);
     const warped = warpPointerEvent(event);
     backgroundSetPointer({ column: warped.x, row: warped.y });
@@ -4524,6 +4599,14 @@ export function mountExomuxDesktop(
           return;
         }
       }
+      if (event.ctrl && event.shift && !event.meta && event.key.toLowerCase() === "v") {
+        const active = controller.activeRuntime();
+        if (active) {
+          terminalSelection.clear();
+          void enqueue(() => pasteFromClipboardToSession(active.sessionId));
+          return;
+        }
+      }
       const selected = controller.activeRuntime()?.selection.active;
       terminalSelection.clear();
       if (selected && event.key === "escape") return;
@@ -4565,26 +4648,51 @@ export function mountExomuxDesktop(
     if (bytes) void enqueueRaw(bytes);
   }));
   unsubscribers.push(app.tui.on("paste", (event) => {
+    const rawPayload = extractExomuxPastePayload(event);
+    const cleanText = event.text.length > 0 ? event.text : new TextDecoder().decode(rawPayload);
+    // Allow pasting into open text-input modals instead of dropping silently.
+    const wantsTextModal = controller.pendingScp.peek() !== undefined ||
+      (controller.shaderManagerVisible.peek() && controller.shaderPathDraft.peek() !== undefined) ||
+      controller.sessionNameDraft.peek() !== undefined ||
+      (!modalOpen() &&
+        controller.windowHost.controller.inspect().activeWindowId === EXOMUX_NETWORK_WINDOW_ID &&
+        controller.networkFilter.peek() !== undefined);
+    if (wantsTextModal) {
+      const singleLine = (sanitizeExomuxClipboard(cleanText) ?? "").replace(/\n+/g, " ");
+      if (controller.pendingScp.peek()) {
+        const request = controller.pendingScp.peek()!;
+        if (singleLine) controller.setScpPassword((request.password + singleLine).slice(0, 256));
+        return;
+      }
+      if (controller.shaderManagerVisible.peek() && controller.shaderPathDraft.peek() !== undefined) {
+        if (singleLine) controller.setShaderPathDraft((controller.shaderPathDraft.peek() ?? "") + singleLine);
+        return;
+      }
+      if (controller.sessionNameDraft.peek() !== undefined) {
+        if (singleLine) controller.appendSessionRenameChar(singleLine);
+        return;
+      }
+      for (const ch of singleLine) controller.appendNetworkFilter(ch);
+      return;
+    }
     terminalSelection.clear();
-    // Preserve the reader's raw bytes when available and let the operation
-    // queue perform the sole bounded copy/encoding step at ingress.
-    const paste = event.buffer.byteLength > 0 ? event.buffer : event.text;
     snapActiveTerminalToLive();
     const pasteTarget = controller.activeRuntime();
     if (pasteTarget) controller.claimTerminalSize(pasteTarget.sessionId);
+    const bracketed = pasteTarget?.screen.inspect().privateModes.includes(2004) ?? false;
+    const paste = encodeExomuxPasteForChild(event, bracketed);
     // A pasted local file path aimed at a network-panel SSH shell becomes a
     // transfer offer instead of literal input; every other paste flows through.
-    const activeSessionId = controller.activeRuntime()?.sessionId;
-    const scpCandidate = event.text.length > 0 && !modalOpen() &&
+    const activeSessionId = pasteTarget?.sessionId;
+    const scpCandidate = cleanText.length > 0 && !modalOpen() &&
       activeSessionId !== undefined && controller.scpEligibleTarget(activeSessionId) !== undefined &&
-      exomuxScpCandidatePath(event.text) !== undefined;
+      exomuxScpCandidatePath(cleanText) !== undefined;
     if (scpCandidate) {
-      const text = event.text;
       prefixIngressPending = false;
       void enqueue(async () => {
         if (modalOpen()) return;
         if (controller.prefixPending.peek()) controller.cancelPrefix();
-        const intercepted = await controller.maybeInterceptScpPaste(text);
+        const intercepted = await controller.maybeInterceptScpPaste(cleanText);
         if (!intercepted) void enqueueRaw(paste);
       });
       return;
@@ -6291,9 +6399,10 @@ const EXOMUX_HELP_ENTRIES: readonly ExomuxHelpEntry[] = [
 ];
 
 const EXOMUX_HELP_NOTES: readonly string[] = [
+  "Terminals persist across reboot/exit; agents (codex, agy, claude, grok, hermes) auto-resume.",
   "Wheel terminals or swipe vertically for styled history; [SCROLL] marks copy mode.",
   "Drag terminal text to copy; double-click a word, triple-click a line. Escape clears.",
-  "Alt-drag overrides child mouse reporting (Shift works if forwarded). Copy needs OSC 52.",
+  "Alt-drag overrides child mouse reporting; Alt-Right-click opens Copy/Paste; Ctrl-Shift-V pastes.",
   "Ctrl-click terminal links to open locally, including links printed by SSH programs.",
   "Title-bar X / Shift-Alt-C kills that terminal; Ctrl-N d/x and quitting only detach.",
   "Ctrl-N & asks before killing. Drag title bars; drag borders to resize.",
