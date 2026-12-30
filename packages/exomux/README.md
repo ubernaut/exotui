@@ -89,23 +89,32 @@ failures and WebSocket close codes/reasons; `client.connectionState.error` retai
 ## Selecting and copying terminal text
 
 Drag with the left mouse button inside a terminal pane to select text; releasing copies it through the host terminal's
-OSC 52 clipboard support. Double-click selects a word, and triple-click selects a line. Hold **Alt** while dragging to
-select inside an application that uses mouse reporting. Shift-drag also works when the host forwards it; Ghostty may
-reserve Shift-drag for its own selection, so use Alt-drag there. Turning off Mouse reporting in the window's settings
-allows an ordinary drag to select.
+OSC 52 clipboard support (retrying short and `WouldBlock` writes so large selections do not truncate) and, when running
+locally on a TTY, also writes to the local OS clipboard (`wl-copy`, `xclip`, `xsel`, `pbcopy`, or PowerShell).
+Double-click selects a word, and triple-click selects a line. Hold **Alt** while dragging to select inside an
+application that uses mouse reporting. Shift-drag also works when the host forwards it; Ghostty may reserve Shift-drag
+for its own selection, so use Alt-drag there. Turning off Mouse reporting in the window's settings allows an ordinary
+drag to select.
 
 Ctrl+C or Ctrl+Shift+C also copies when text is highlighted; with no selection those keys go to the child terminal.
-Right-click a selection for Copy, or use Paste to insert text from the viewer machine's clipboard. Paste needs a local
-clipboard helper (`wl-paste` on Wayland, `xclip` on X11, `pbpaste` on macOS, or PowerShell on Windows). Over SSH without
-a local clipboard provider, use your outer terminal's Paste command. Cut is unavailable for read-only terminal output.
+Ctrl+Shift+V pastes into the active terminal. Right-click a selection for Copy, or use Paste to insert text from the
+viewer machine's clipboard (hold **Alt** or **Shift** while right-clicking to open the context menu inside a
+mouse-reporting app). Paste checks local clipboard helpers (`wl-paste` on Wayland, `xclip` or `xsel` on X11, `pbpaste`
+on macOS, or PowerShell on Windows) and falls back to Exomux's internal copy register when no local helper is available;
+over SSH without a local clipboard provider, use your outer terminal's Paste command. Bracketed-paste payloads are
+unwrapped for non-DECSET-2004 children and re-framed safely (stripping embedded markers) for mode-2004 children. Pasting
+also works in open text-input modals (session rename, shader path, SCP password, and Network filter). Cut is unavailable
+for read-only terminal output.
 
-Selection stays within the pane and freezes its displayed text while selected; the child keeps running. Escape clears
-the selection without sending Escape to the child. Typing, pasting, scrolling, or starting another mouse gesture clears
-it too. Wheel into history before selecting older output. Touch continues to scroll and interact with applications.
+Selection stays within the pane and freezes its displayed text while selected (holding the frozen pre-sync frame during
+DECSET 2026 updates); the child keeps running. Escape clears the selection without sending Escape to the child. Typing,
+pasting, scrolling, or starting another mouse gesture clears it too. Wheel into history before selecting older output.
+Touch continues to scroll and interact with applications.
 
-Copied text preserves Unicode glyphs, removes terminal padding, joins soft-wrapped rows, and keeps explicit newlines.
-Selections are limited to the visible viewport and 100 KB per clipboard write. The reusable
-`TerminalSelectionController` is exported by exotui's root, `./runtime`, `./terminal`, and `./web` entrypoints.
+Copied text preserves Unicode glyphs, removes terminal padding, joins soft-wrapped rows (clearing synthetic wrap flags
+and split wide glyphs at cropped window edges), and keeps explicit newlines. Selections are limited to the visible
+viewport and 100 KB per clipboard write. The reusable `TerminalSelectionController` is exported by exotui's root,
+`./runtime`, `./terminal`, and `./web` entrypoints.
 
 Inline applications can scroll their transcript above a fixed prompt: these rows remain available in exomux history,
 including when Codex or Claude runs through SSH. Apps that request mouse reporting still receive ordinary wheel events.
@@ -154,25 +163,60 @@ Exomux hosts are named sessions, tmux-style. A bare launch attaches to the one l
 (`main`) when none exists, and prints the list below instead of guessing when several are live. Each session is its own
 detached host: its shells survive client exit and crash independently of every other session.
 
-| Flag              | Behavior                                                                                 |
-| ----------------- | ---------------------------------------------------------------------------------------- |
-| _(none)_          | Attach to the single live session, or create `main` when there is none                   |
-| `-a <name>`       | Attach to that session only; never launches a host                                       |
-| `-n [name]`       | Create a new session (numeric names are generated when omitted); never reuses a live one |
-| `--list-sessions` | Print every session: state, uptime, terminal count, and foreground commands              |
-| `--reset-config`  | Reset saved settings to safe defaults and exit                                           |
-| `-h`, `--help`    | List every flag and prefix command                                                       |
+| Flag                      | Behavior                                                                                 |
+| ------------------------- | ---------------------------------------------------------------------------------------- |
+| _(none)_                  | Attach to the single live session, or create `main` when there is none                   |
+| `-a <name>`               | Attach to a live or `saved` session (resurrecting saved terminals into a fresh host)     |
+| `-n [name]`               | Create a new session (numeric names are generated when omitted); never reuses a live one |
+| `--list-sessions`         | Print every live and saved session: state, uptime, terminal count, and running commands  |
+| `--delete-session <name>` | Delete a saved session's state directory                                                 |
+| `--fresh`, `--no-restore` | Start without restoring saved layout or terminals                                        |
+| `--memory`                | Do not persist this session's window layout or terminals                                 |
+| `--reset-config`          | Reset saved settings to safe defaults and exit                                           |
+| `-h`, `--help`            | List every flag and prefix command                                                       |
 
 `-h`/`--help` prints the full list, and a launch that fails prints it too and suggests `--reset-config`.
 
 ```
 NAME  STATE       UP      TERMINALS  RUNNING
 main  attachable  3h 12m  2          nvim, htop
-work  attachable  1d 2h   1          cargo
+work  saved       -       1          codex
 ```
 
 The default session keeps its state where pre-session Exomux kept it, so an already-running host and its persisted
 layout carry across the upgrade unrenamed; named sessions live under `sessions/<name>/` beside it.
+
+## Session persistence and automatic agent resume
+
+Exomux persists live daemon terminal metadata atomically (`0600`) to `terminals.json` (with a `.bak` copy) periodically,
+on debounced lifecycle changes, and during shutdown before terminating PTYs (handling `SIGTERM`, `SIGINT`, RPC shutdown,
+and Quit → Terminate). Both **Persist sessions** (`persistSessions`) and **Auto-resume agents** (`autoResumeAgents`)
+default to **on** in Settings. Use `--fresh` / `--no-restore` to skip restoring on launch, `--memory` to disable
+persistence for a session, or `--delete-session <name>` to remove a saved session.
+
+Stopped named sessions with non-empty `terminals.json` stay listed as `saved` in `--list-sessions` and the Sessions
+panel and can be resurrected with `-a <name>` or by selecting them in the panel. On cold-start restore, Exomux spawns
+saved terminals into the fresh host and remaps window/pane IDs in `layout.json` before mounting.
+
+Automatic agent resume detects active foreground CLI agents from the PTY process tree (using Linux `/proc` or POSIX
+`ps`, open session FDs, and read-only SQLite via built-in `node:sqlite` on Deno / `bun:sqlite` on Bun) with built-in
+support for `codex`, `agy`, `claude`, `grok`, `hermes`, `gemini`, `opencode`, `aider`, `amp`, `qwen`, `goose`, and `pi`.
+Resumed agents launch via an argv-only POSIX `/bin/sh` wrapper (`exomux-resume`) that drops back into the user's shell
+if the agent exits or fails. You can also register custom providers in `~/.config/exomux/exomux.json`:
+
+```json
+{
+  "customAgentProviders": [
+    {
+      "id": "my-agent",
+      "binaries": ["my-agent"],
+      "resumeArgs": ["--continue"],
+      "sessionIdFlag": "--session",
+      "preserveFlags": ["--model"]
+    }
+  ]
+}
+```
 
 ## Settings and config
 

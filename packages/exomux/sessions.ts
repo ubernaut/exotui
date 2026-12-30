@@ -15,6 +15,7 @@ import {
   readExomuxHostDescriptor,
   removeExomuxHostDescriptor,
 } from "./client.ts";
+import { readExomuxTerminalsSnapshot } from "./session_persistence.ts";
 
 /** The session bare launches create; legacy state directories map onto it unrenamed. */
 export const EXOMUX_DEFAULT_SESSION_NAME = "main";
@@ -37,12 +38,13 @@ export function assertExomuxSessionName(value: string): string {
   return value;
 }
 
-/** Where one named session keeps its host descriptor and persisted layout. */
+/** Where one named session keeps its host descriptor, layout, and persisted terminals. */
 export interface ExomuxSessionPaths {
   readonly name: string;
   readonly stateDirectory: string;
   readonly descriptorPath: string;
   readonly layoutPath: string;
+  readonly terminalsPath: string;
 }
 
 /**
@@ -61,6 +63,7 @@ export function resolveExomuxSessionPaths(stateRoot: string, name: string): Exom
     stateDirectory,
     descriptorPath: joinPath(stateDirectory, "host.json"),
     layoutPath: joinPath(stateDirectory, "layout.json"),
+    terminalsPath: joinPath(stateDirectory, "terminals.json"),
   });
 }
 
@@ -84,7 +87,7 @@ export function generateExomuxSessionName(existing: Iterable<string>): string {
   }
 }
 
-export type ExomuxSessionState = "attachable" | "unresponsive" | "stopped";
+export type ExomuxSessionState = "attachable" | "unresponsive" | "saved" | "stopped";
 
 /** One terminal inside a probed session, as shown by session listings. */
 export interface ExomuxSessionTerminal {
@@ -119,7 +122,12 @@ export interface ProbeExomuxSessionsOptions {
 export async function discoverExomuxSessions(stateRoot: string): Promise<readonly ExomuxSessionPaths[]> {
   const sessions: ExomuxSessionPaths[] = [];
   const main = resolveExomuxSessionPaths(stateRoot, EXOMUX_DEFAULT_SESSION_NAME);
-  if (await regularFileExists(main.descriptorPath) || await regularFileExists(main.layoutPath)) sessions.push(main);
+  if (
+    await regularFileExists(main.descriptorPath) || await regularFileExists(main.layoutPath) ||
+    await regularFileExists(main.terminalsPath)
+  ) {
+    sessions.push(main);
+  }
   const namedRoot = joinPath(stateRoot, "sessions");
   const entries: RuntimeDirEntry[] = [];
   try {
@@ -132,8 +140,11 @@ export async function discoverExomuxSessions(stateRoot: string): Promise<readonl
     if (!entry.isDirectory || !isExomuxSessionName(entry.name)) continue;
     if (entry.name === EXOMUX_DEFAULT_SESSION_NAME) continue;
     const paths = resolveExomuxSessionPaths(stateRoot, entry.name);
-    // A directory with neither descriptor nor layout never hosted anything.
-    if (await regularFileExists(paths.descriptorPath) || await regularFileExists(paths.layoutPath)) {
+    // A directory with neither descriptor, layout, nor saved snapshot never hosted anything.
+    if (
+      await regularFileExists(paths.descriptorPath) || await regularFileExists(paths.layoutPath) ||
+      await regularFileExists(paths.terminalsPath)
+    ) {
       sessions.push(paths);
     }
   }
@@ -208,13 +219,33 @@ async function exomuxSessionIsLaunching(descriptorPath: string, now: () => numbe
   }
 }
 
+async function probeStoppedOrSavedSession(paths: ExomuxSessionPaths): Promise<ExomuxSessionProbe> {
+  const snapshot = await readExomuxTerminalsSnapshot(paths.terminalsPath).catch(() => undefined);
+  if (snapshot && snapshot.terminals.length > 0) {
+    return {
+      ...paths,
+      state: "saved",
+      terminals: snapshot.terminals.map((terminal) =>
+        Object.freeze({
+          title: terminal.agent ? `${terminal.agent.provider}: ${terminal.title}` : terminal.title,
+          commandLine: terminal.agent
+            ? `${terminal.agent.binary} ${terminal.agent.resumeArgs.join(" ")}`
+            : terminal.command,
+          running: false,
+        })
+      ),
+    };
+  }
+  return { ...paths, state: "stopped", terminals: [] };
+}
+
 async function probeExomuxSession(
   paths: ExomuxSessionPaths,
   options: ProbeExomuxSessionsOptions,
 ): Promise<ExomuxSessionProbe> {
   const now = options.now ?? Date.now;
   const descriptor = await readExomuxHostDescriptor(paths.descriptorPath).catch(() => undefined);
-  if (!descriptor) return { ...paths, state: "stopped", terminals: [] };
+  if (!descriptor) return await probeStoppedOrSavedSession(paths);
   let client: Awaited<ReturnType<typeof connectExomuxWebSocket>> | undefined;
   try {
     client = await connectExomuxWebSocket({
@@ -243,7 +274,7 @@ async function probeExomuxSession(
     const process = await (options.processProbe ?? probeExomuxHostProcess)(descriptor.pid);
     if (process === "dead" || process === "foreign") {
       await removeExomuxHostDescriptor(paths.descriptorPath, descriptor.hostId);
-      return { ...paths, state: "stopped", terminals: [] };
+      return await probeStoppedOrSavedSession(paths);
     }
     return {
       ...paths,
@@ -265,7 +296,7 @@ export function formatExomuxSessionList(probes: readonly ExomuxSessionProbe[]): 
     probe.name,
     probe.state,
     probe.upMs === undefined ? "-" : formatExomuxUptime(probe.upMs),
-    probe.state === "attachable" ? String(probe.terminals.length) : "-",
+    probe.state === "attachable" || probe.state === "saved" ? String(probe.terminals.length) : "-",
     describeExomuxSessionActivity(probe),
   ]);
   const widths = header.map((column, index) => Math.max(column.length, ...rows.map((row) => row[index]!.length)));
@@ -289,6 +320,12 @@ export function formatExomuxUptime(upMs: number): string {
 function describeExomuxSessionActivity(probe: ExomuxSessionProbe): string {
   if (probe.state === "unresponsive") return `host pid ${probe.descriptor?.pid} is not answering`;
   if (probe.state === "stopped") return "not running";
+  if (probe.state === "saved") {
+    const titles = probe.terminals.map((terminal) => terminal.title || terminal.commandLine);
+    const shown = titles.slice(0, 4);
+    const extra = titles.length - shown.length;
+    return `${titles.length} saved: ${shown.join(", ")}${extra > 0 ? ` (+${extra} more)` : ""}`;
+  }
   const titles = probe.terminals
     .filter((terminal) => terminal.running)
     .map((terminal) => terminal.title || terminal.commandLine);

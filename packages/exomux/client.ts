@@ -60,6 +60,8 @@ export interface ExomuxLocalHostDescriptor {
   readonly queryArbitration?: true;
   /** New hosts maintain a shadow screen model to restore rotated replays via ANSI snapshots. */
   readonly screenSnapshot?: true;
+  /** New hosts persist live terminal metadata to `terminals.json` for cold-restart restore. */
+  readonly sessionPersistence?: true;
 }
 
 /** Minimal WebSocket seam used by deterministic client tests. */
@@ -115,6 +117,8 @@ export interface ConnectExomuxLocalHostOptions {
   readonly timeoutMs?: number;
   readonly requestTimeoutMs?: number;
   readonly mode?: ExomuxConnectMode;
+  /** Whether a newly launched daemon should persist terminal snapshots (`--memory` when false). */
+  readonly persistSessions?: boolean;
   readonly processProbe?: ExomuxProcessProbe;
   readonly createWebSocket?: (url: string) => ExomuxWebSocketLike;
   readonly spawnDaemon?: (options: {
@@ -905,7 +909,12 @@ export async function connectOrLaunchExomuxLocalHost(
     if (options.spawnDaemon) {
       await options.spawnDaemon({ descriptorPath, authToken, mainModuleUrl });
     } else {
-      spawnDetachedExomuxDaemon({ descriptorPath, authToken, mainModuleUrl });
+      spawnDetachedExomuxDaemon({
+        descriptorPath,
+        authToken,
+        mainModuleUrl,
+        persistSessions: options.persistSessions,
+      });
     }
     while (Date.now() < deadline) {
       const launched = await tryConnectDescriptor(descriptorPath, options);
@@ -1098,7 +1107,8 @@ function normalizeExomuxHostDescriptor(value: unknown): ExomuxLocalHostDescripto
     (keys.includes("sharedWorkspace") && record.sharedWorkspace !== true) ||
     (keys.includes("sanitizedChildEnv") && record.sanitizedChildEnv !== true) ||
     (keys.includes("queryArbitration") && record.queryArbitration !== true) ||
-    (keys.includes("screenSnapshot") && record.screenSnapshot !== true)
+    (keys.includes("screenSnapshot") && record.screenSnapshot !== true) ||
+    (keys.includes("sessionPersistence") && record.sessionPersistence !== true)
   ) {
     throw invalidDescriptor();
   }
@@ -1114,6 +1124,7 @@ function normalizeExomuxHostDescriptor(value: unknown): ExomuxLocalHostDescripto
     ...(record.sanitizedChildEnv === true ? { sanitizedChildEnv: true as const } : {}),
     ...(record.queryArbitration === true ? { queryArbitration: true as const } : {}),
     ...(record.screenSnapshot === true ? { screenSnapshot: true as const } : {}),
+    ...(record.sessionPersistence === true ? { sessionPersistence: true as const } : {}),
   });
 }
 
@@ -1248,12 +1259,18 @@ export async function quarantineExomuxHostDescriptor(path: string, hostId: strin
 export function exomuxDaemonLaunchArgs(options: {
   readonly descriptorPath: string;
   readonly mainModuleUrl: URL;
+  /** When false, passes `--memory` so the daemon skips terminal persistence. */
+  readonly persistSessions?: boolean;
   /** Defaults to the real build mode; tests exercise both branches explicitly. */
   readonly standalone?: boolean;
   /** Runtime override makes launch arguments testable without spawning. */
   readonly runtime?: "deno" | "bun";
 }): string[] {
-  const daemonFlags = ["--daemon", `--descriptor=${options.descriptorPath}`];
+  const daemonFlags = [
+    "--daemon",
+    `--descriptor=${options.descriptorPath}`,
+    ...(options.persistSessions === false ? ["--memory"] : []),
+  ];
   if (options.standalone ?? runtimeHost.build.standalone) return daemonFlags;
   const runtime = options.runtime ?? (typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "bun" : "deno");
   const runtimeFlags = runtime === "bun" ? ["run"] : ["run", "-A", "--unstable-webgpu"];
@@ -1264,10 +1281,12 @@ function spawnDetachedExomuxDaemon(options: {
   descriptorPath: string;
   authToken: string;
   mainModuleUrl: URL;
+  persistSessions?: boolean;
 }): void {
   const daemonArgs = exomuxDaemonLaunchArgs({
     descriptorPath: options.descriptorPath,
     mainModuleUrl: options.mainModuleUrl,
+    persistSessions: options.persistSessions,
   });
   const launch = detachedDaemonCommand(daemonArgs);
   const child = new runtimeHost.Command(launch.command, {

@@ -302,6 +302,10 @@ export interface RuntimeHost {
   chmod(path: string | URL, mode: number): Promise<void>;
   stat(path: string | URL): Promise<RuntimeFileInfo>;
   statSync(path: string | URL): RuntimeFileInfo;
+  /** Resolves the target of a symbolic link asynchronously. */
+  readLink(path: string | URL): Promise<string>;
+  /** Resolves the target of a symbolic link synchronously. */
+  readLinkSync(path: string | URL): string;
   lstat(path: string | URL): Promise<RuntimeFileInfo>;
   lstatSync(path: string | URL): RuntimeFileInfo;
   readDir(path: string | URL): AsyncIterable<RuntimeDirEntry>;

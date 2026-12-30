@@ -10,9 +10,9 @@ separate while shared module declarations are listed once with explicit entrypoi
 - Module visits: 1149
 - Unique re-export declarations: 756
 - Re-export declaration visits: 1146
-- Unique symbol declarations: 5222
-- Symbol declaration visits: 10628
-- Documented symbol declarations: 5191
+- Unique symbol declarations: 5225
+- Symbol declaration visits: 10636
+- Documented symbol declarations: 5194
 - Documentation coverage: 99.41%
 - Duplicate symbol groups: 0
 - Missing targets: 0
@@ -21,7 +21,7 @@ separate while shared module declarations are listed once with explicit entrypoi
 
 | Specifier             | Path                                 | Runtime  | Stability    | Modules | Symbols |    Docs |
 | --------------------- | ------------------------------------ | -------- | ------------ | ------: | ------: | ------: |
-| `.`                   | `./mod.ts`                           | terminal | stable       |     464 |    4434 | 100.00% |
+| `.`                   | `./mod.ts`                           | terminal | stable       |     464 |    4437 | 100.00% |
 | `./app`               | `./mod.app.ts`                       | terminal | beta         |      53 |     106 |  98.11% |
 | `./document`          | `./mod.document.ts`                  | shared   | beta         |      12 |      89 | 100.00% |
 | `./mermaid`           | `./mod.mermaid.ts`                   | shared   | experimental |      12 |      65 | 100.00% |
@@ -34,8 +34,8 @@ separate while shared module declarations are listed once with explicit entrypoi
 | `./viz/three`         | `./src/viz/three/mod.ts`             | shared   | experimental |       3 |      10 |  90.00% |
 | `./showcase`          | `./src/showcase/mod.ts`              | shared   | beta         |       6 |      53 |  98.11% |
 | `./theme`             | `./mod.theme.ts`                     | shared   | beta         |      16 |     264 | 100.00% |
-| `./runtime`           | `./mod.runtime.ts`                   | shared   | beta         |      93 |     934 | 100.00% |
-| `./terminal`          | `./mod.terminal.ts`                  | terminal | beta         |      27 |     244 |  99.59% |
+| `./runtime`           | `./mod.runtime.ts`                   | shared   | beta         |      93 |     936 | 100.00% |
+| `./terminal`          | `./mod.terminal.ts`                  | terminal | beta         |      27 |     247 |  99.60% |
 | `./testing`           | `./mod.testing.ts`                   | terminal | beta         |      16 |     109 | 100.00% |
 | `./layout/yoga`       | `./src/layout/solvers/yoga.ts`       | shared   | experimental |       1 |       4 | 100.00% |
 | `./layout/taffy`      | `./src/layout/taffy.ts`              | shared   | experimental |       2 |      24 | 100.00% |
@@ -50,8 +50,8 @@ Full terminal package with core TUI runtime, widgets, app primitives, themes, ru
 - Stability: stable
 - Modules: 464
 - Re-export declarations: 465
-- Exported symbols: 4434
-- Documented symbols: 4434
+- Exported symbols: 4437
+- Documented symbols: 4437
 - Documentation coverage: 100.00%
 - Duplicate symbols: 0
 - Missing targets: 0
@@ -245,8 +245,8 @@ Shared runtime primitives for scheduling, storage, workers, resources, diagnosti
 - Stability: beta
 - Modules: 93
 - Re-export declarations: 92
-- Exported symbols: 934
-- Documented symbols: 934
+- Exported symbols: 936
+- Documented symbols: 936
 - Documentation coverage: 100.00%
 - Duplicate symbols: 0
 - Missing targets: 0
@@ -260,9 +260,9 @@ Terminal parser, screen, shell, backend, PTY, workspace, and input-reader primit
 - Stability: beta
 - Modules: 27
 - Re-export declarations: 26
-- Exported symbols: 244
-- Documented symbols: 243
-- Documentation coverage: 99.59%
+- Exported symbols: 247
+- Documented symbols: 246
+- Documentation coverage: 99.60%
 - Duplicate symbols: 0
 - Missing targets: 0
 
@@ -601,7 +601,7 @@ Real Taffy WASM layout solver over the pinned npm:taffy-layout distribution.
 | [`src/i18n/width_variants.ts`](#src-i18n-width-variants-ts)                                           | `.`, `./web`                             |          0 |       5 |          5 |
 | [`src/input_envelope.ts`](#src-input-envelope-ts)                                                     | `.`, `./web`                             |          0 |      28 |         28 |
 | [`src/input_lifecycle.ts`](#src-input-lifecycle-ts)                                                   | `.`                                      |          0 |      24 |         24 |
-| [`src/input_reader/mod.ts`](#src-input-reader-mod-ts)                                                 | `.`, `./terminal`                        |          1 |       2 |          2 |
+| [`src/input_reader/mod.ts`](#src-input-reader-mod-ts)                                                 | `.`, `./terminal`                        |          1 |       3 |          3 |
 | [`src/input_reader/types.ts`](#src-input-reader-types-ts)                                             | `.`, `./shell`, `./remote`, `./terminal` |          0 |      12 |         12 |
 | [`src/input.ts`](#src-input-ts)                                                                       | `.`                                      |          0 |       1 |          1 |
 | [`src/key_sequences.ts`](#src-key-sequences-ts)                                                       | `.`, `./web`                             |          0 |      24 |         24 |
@@ -694,7 +694,7 @@ Real Taffy WASM layout solver over the pinned npm:taffy-layout distribution.
 | [`src/runtime/diagnostics.ts`](#src-runtime-diagnostics-ts)                                           | `.`, `./runtime`                         |          0 |      12 |         12 |
 | [`src/runtime/graphics_surface.ts`](#src-runtime-graphics-surface-ts)                                 | `.`, `./web`, `./runtime`                |          0 |      24 |         24 |
 | [`src/runtime/health_snapshot.ts`](#src-runtime-health-snapshot-ts)                                   | `.`, `./runtime`                         |          0 |       5 |          5 |
-| [`src/runtime/host_desktop.ts`](#src-runtime-host-desktop-ts)                                         | `.`, `./runtime`, `./terminal`           |          0 |       4 |          4 |
+| [`src/runtime/host_desktop.ts`](#src-runtime-host-desktop-ts)                                         | `.`, `./runtime`, `./terminal`           |          0 |       6 |          6 |
 | [`src/runtime/host_terminal_probe.ts`](#src-runtime-host-terminal-probe-ts)                           | `.`, `./runtime`, `./terminal`           |          0 |       6 |          6 |
 | [`src/runtime/host_types.ts`](#src-runtime-host-types-ts)                                             | `.`, `./runtime`                         |          0 |      26 |         26 |
 | [`src/runtime/host.ts`](#src-runtime-host-ts)                                                         | `.`, `./runtime`                         |          1 |       1 |          1 |
@@ -5789,10 +5789,11 @@ _Entrypoints: `.`, `./terminal`_
 | --------------------------- | ---- | ----- |
 | `src/input_reader/types.ts` | star | -     |
 
-| Symbol             | Kind     | Type Only | JSDoc |
-| ------------------ | -------- | --------- | ----- |
-| `emitInputEvents`  | function | no        | yes   |
-| `InputEventRecord` | type     | yes       | yes   |
+| Symbol                  | Kind     | Type Only | JSDoc |
+| ----------------------- | -------- | --------- | ----- |
+| `emitInputEvents`       | function | no        | yes   |
+| `hasOpenBracketedPaste` | function | no        | yes   |
+| `InputEventRecord`      | type     | yes       | yes   |
 
 ### src/input_reader/types.ts
 
@@ -7438,6 +7439,8 @@ _Entrypoints: `.`, `./runtime`, `./terminal`_
 | `readLocalHostClipboard`         | function  | no        | yes   |
 | `ReadLocalHostClipboardOptions`  | interface | yes       | yes   |
 | `sanitizeTerminalClipboardPaste` | function  | no        | yes   |
+| `writeLocalHostClipboard`        | function  | no        | yes   |
+| `WriteLocalHostClipboardOptions` | interface | yes       | yes   |
 
 ### src/runtime/host_terminal_probe.ts
 

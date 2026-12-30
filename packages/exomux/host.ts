@@ -12,6 +12,16 @@ import {
   type TerminalSessionHandle,
 } from "@ubernaut/exotui/terminal";
 import { createBunPtyTerminalBackend, createSigmaPtyTerminalBackend } from "@ubernaut/exotui/terminal";
+import type { ExomuxCustomAgentProvider } from "./agent_providers.ts";
+import {
+  capturePersistedTerminal,
+  EXOMUX_PERSISTED_TERMINALS_SCHEMA_VERSION,
+  type ExomuxInspectableSession,
+  type ExomuxPersistedTerminal,
+  type ExomuxSnapshotReason,
+  persistedTerminalsFingerprint,
+  writeExomuxTerminalsSnapshot,
+} from "./session_persistence.ts";
 import {
   decodeExomuxClientMessage,
   decodeExomuxData,
@@ -115,6 +125,20 @@ export interface ExomuxHostInspection {
   backend?: ExomuxHostBackendInspection;
 }
 
+/** Optional daemon-side terminal session persistence configuration. */
+export interface ExomuxHostPersistenceOptions {
+  /** Resolves the snapshot path dynamically so live renames redirect subsequent writes. */
+  readonly snapshotPath: () => string;
+  /** Periodic snapshot interval in milliseconds (default 10,000). */
+  readonly intervalMs?: number;
+  /** Debounce delay for spawn/exit/kill lifecycle snapshots in milliseconds (default 500). */
+  readonly lifecycleDebounceMs?: number;
+  /** Optional custom agent CLI resume rules loaded from config. */
+  readonly customProviders?: readonly ExomuxCustomAgentProvider[];
+  /** Injectable per-session snapshot builder for deterministic tests. */
+  readonly captureSession?: (session: ExomuxInspectableSession) => Promise<ExomuxPersistedTerminal>;
+}
+
 export interface ExomuxHostControllerOptions {
   authToken: string;
   backend?: TerminalBackend;
@@ -123,6 +147,8 @@ export interface ExomuxHostControllerOptions {
   idFactory?: () => string;
   now?: () => number;
   limits?: Partial<ExomuxHostLimits>;
+  /** Optional terminal snapshot persistence (periodic, lifecycle, and shutdown). */
+  persistence?: ExomuxHostPersistenceOptions;
   /**
    * Relocates the daemon's private descriptor to a new path when a session is
    * renamed. Returns true on success. Absent when the host was not launched by
@@ -246,6 +272,9 @@ function buildScreenSnapshotEntries(
 interface HostSession {
   id: string;
   handle: TerminalSessionHandle;
+  command: string;
+  args: readonly string[];
+  initialCwd?: string;
   title: string;
   titleCheckedAt: number;
   titleRefreshTimer?: ReturnType<typeof setTimeout>;
@@ -309,6 +338,7 @@ export class ExomuxHostController {
   readonly #idFactory: () => string;
   readonly #now: () => number;
   readonly #limits: Readonly<ExomuxHostLimits>;
+  readonly #persistence?: ExomuxHostPersistenceOptions;
   readonly #relocateDescriptor?: (descriptorPath: string) => boolean | Promise<boolean>;
   readonly #connections = new Map<string, HostConnection>();
   /**
@@ -319,6 +349,10 @@ export class ExomuxHostController {
   readonly #workspace = new Map<string, { revision: number; payload: unknown }>();
   readonly #sessions = new Map<string, HostSession>();
   readonly #shutdownListeners = new Set<() => void>();
+  #persistTimer?: ReturnType<typeof setInterval>;
+  #persistLifecycleTimer?: ReturnType<typeof setTimeout>;
+  #persistTail: Promise<void> = Promise.resolve();
+  #lastPersistFingerprint?: string;
   #backendPromise?: Promise<ExomuxTerminalBackendSelection>;
   #selection?: ExomuxTerminalBackendSelection;
   #pendingSpawns = 0;
@@ -334,7 +368,16 @@ export class ExomuxHostController {
     this.id = normalizeGeneratedId(options.hostId ?? this.#idFactory(), "host");
     this.#now = options.now ?? (() => Date.now());
     this.#limits = normalizeHostLimits(options.limits);
+    this.#persistence = options.persistence;
     this.#relocateDescriptor = options.relocateDescriptor;
+    if (this.#persistence) {
+      const intervalMs = Math.max(100, Math.floor(this.#persistence.intervalMs ?? 10_000));
+      this.#persistTimer = setInterval(() => {
+        if (!this.#running) return;
+        this.#enqueuePersist("periodic", false);
+      }, intervalMs);
+      runtimeHost.unrefTimer?.(this.#persistTimer);
+    }
     // An injected backend or factory is taken at its word — only the default
     // path can report a PTY rejection, because only it attempts the load.
     const backend = options.backend;
@@ -710,6 +753,9 @@ export class ExomuxHostController {
       const session: HostSession = {
         id,
         handle,
+        command: request.command,
+        args: request.args ? [...request.args] : [],
+        ...(request.cwd !== undefined ? { initialCwd: request.cwd } : {}),
         title: normalizeApplicationTitle(inspection.title) ?? fallbackTitle,
         titleCheckedAt: createdAt,
         columns: initialColumns,
@@ -745,6 +791,7 @@ export class ExomuxHostController {
       session.ready = true;
       // Tell every other client about the new terminal immediately.
       this.#broadcastState(session);
+      this.#scheduleLifecyclePersist();
       for (const chunk of pendingOutput.splice(0)) this.#appendOutput(session, chunk);
       void handle.closed.then((inspection) => this.#observeClosed(session, inspection)).catch(() => {
         this.#observeClosed(session, undefined);
@@ -928,6 +975,7 @@ export class ExomuxHostController {
     if (this.#sessions.get(session.id) !== session || session.terminated) return;
     session.updatedAt = this.#now();
     this.#broadcastState(session);
+    this.#scheduleLifecyclePersist();
   }
 
   #broadcastState(session: HostSession): void {
@@ -992,11 +1040,90 @@ export class ExomuxHostController {
     session.clients.clear();
     session.replay.length = 0;
     session.replayBytes = 0;
+    if (this.#running) this.#scheduleLifecyclePersist();
+  }
+
+  /** Forces an immediate terminal snapshot write when persistence is configured. */
+  async persistNow(reason: ExomuxSnapshotReason = "lifecycle"): Promise<void> {
+    if (!this.#persistence) return;
+    await this.#enqueuePersist(reason, true);
+  }
+
+  #scheduleLifecyclePersist(): void {
+    if (!this.#persistence || !this.#running) return;
+    clearTimeout(this.#persistLifecycleTimer);
+    const delay = Math.max(0, Math.floor(this.#persistence.lifecycleDebounceMs ?? 500));
+    this.#persistLifecycleTimer = setTimeout(() => {
+      this.#persistLifecycleTimer = undefined;
+      if (!this.#running) return;
+      this.#enqueuePersist("lifecycle", false);
+    }, delay);
+    runtimeHost.unrefTimer?.(this.#persistLifecycleTimer);
+  }
+
+  #enqueuePersist(reason: ExomuxSnapshotReason, force: boolean): Promise<void> {
+    const persistence = this.#persistence;
+    if (!persistence) return Promise.resolve();
+    const run = async (): Promise<void> => {
+      const sessions = [...this.#sessions.values()]
+        .filter((s) => !s.terminated && !s.terminating)
+        .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+      const capture = persistence.captureSession ??
+        ((inspectable: ExomuxInspectableSession) =>
+          capturePersistedTerminal(inspectable, { customProviders: persistence.customProviders }));
+      const terminals: ExomuxPersistedTerminal[] = [];
+      for (const session of sessions) {
+        const inspection = safeHandleInspection(session.handle);
+        if (!inspection.running) continue;
+        const screenInspection = session.screen.inspect();
+        const inspectable: ExomuxInspectableSession = {
+          sessionId: session.id,
+          title: session.title,
+          command: session.command,
+          args: session.args,
+          ...(session.initialCwd !== undefined ? { initialCwd: session.initialCwd } : {}),
+          ...(screenInspection.workingDirectory ? { screenCwd: screenInspection.workingDirectory } : {}),
+          columns: session.columns,
+          rows: session.rows,
+          createdAt: session.createdAt,
+          updatedAt: session.updatedAt,
+          running: true,
+          ...(inspection.pid !== undefined ? { leaderPid: inspection.pid } : {}),
+        };
+        try {
+          terminals.push(await capture(inspectable));
+        } catch {
+          // Best-effort per session: one unreadable process never blocks saving the rest.
+        }
+      }
+      const fingerprint = persistedTerminalsFingerprint(terminals);
+      if (!force && fingerprint === this.#lastPersistFingerprint) return;
+      this.#lastPersistFingerprint = fingerprint;
+      await writeExomuxTerminalsSnapshot(persistence.snapshotPath(), {
+        schemaVersion: EXOMUX_PERSISTED_TERMINALS_SCHEMA_VERSION,
+        savedAt: this.#now(),
+        hostId: this.id,
+        reason,
+        terminals,
+      });
+    };
+    const next = this.#persistTail.then(run, run).catch(() => undefined);
+    this.#persistTail = next;
+    return next;
   }
 
   async #performShutdown(beforeClose?: () => void | Promise<void>): Promise<void> {
     if (!this.#running) return;
     this.#running = false;
+    clearInterval(this.#persistTimer);
+    this.#persistTimer = undefined;
+    clearTimeout(this.#persistLifecycleTimer);
+    this.#persistLifecycleTimer = undefined;
+    // Capture live processes BEFORE terminating PTYs so reboot/SIGTERM/Terminate
+    // saves every running terminal, cwd, and active agent session id.
+    if (this.#persistence) {
+      await this.#enqueuePersist("shutdown", true);
+    }
     const sessions = [...this.#sessions.values()];
     const terminations = await Promise.allSettled(sessions.map((session) => this.#terminate(session)));
     if (terminations.some((result) => result.status === "rejected")) {

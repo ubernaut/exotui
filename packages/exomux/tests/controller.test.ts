@@ -147,6 +147,7 @@ Deno.test("Exomux launcher defaults to durable client mode and parses explicit d
   assertEquals(parseExomuxShowcaseArgs([]), {
     daemon: false,
     persistLayout: true,
+    fresh: false,
     listSessions: false,
     newSession: false,
     showHelp: false,
@@ -162,6 +163,7 @@ Deno.test("Exomux launcher defaults to durable client mode and parses explicit d
     {
       daemon: true,
       persistLayout: true,
+      fresh: false,
       listSessions: false,
       newSession: false,
       showHelp: false,
@@ -174,6 +176,7 @@ Deno.test("Exomux launcher defaults to durable client mode and parses explicit d
   assertEquals(parseExomuxShowcaseArgs(["--memory"]), {
     daemon: false,
     persistLayout: false,
+    fresh: false,
     listSessions: false,
     newSession: false,
     showHelp: false,

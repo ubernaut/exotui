@@ -56,8 +56,9 @@ export async function emitInputEvents(
     // omit
   }
 
-  const maxbuffer = new Uint8Array(1024);
+  const maxbuffer = new Uint8Array(16_384);
   let pending = new Uint8Array(0);
+  let inOverflowPaste = false;
   let pendingRead: Promise<number | null> | null = null;
   const interval = Math.max(0, Number.isFinite(minReadInterval) ? minReadInterval : 0);
 
@@ -82,23 +83,38 @@ export async function emitInputEvents(
     }
   };
 
+  const flushPending = (flushed: Uint8Array): void => {
+    if (hasOpenBracketedPaste(flushed)) {
+      const payload = flushed.subarray(BRACKETED_PASTE_START.length);
+      emitEvent({ key: "paste", text: textDecoder.decode(payload), buffer: payload });
+      return;
+    }
+    for (const event of decodeBuffer(flushed, true)) emitEvent(event);
+  };
+
   while (!options.signal?.aborted) {
     pendingRead ??= stdin.read(maxbuffer);
     let size: number | null;
-    if (pending.length > 0) {
+    if (pending.length > 0 || inOverflowPaste) {
       // A held-back tail is usually a lone ESC that may or may not be the
-      // start of a sequence. Real sequences arrive in one write; if no
-      // continuation shows up quickly, deliver it as the escape key instead
-      // of fusing it with the next unrelated keypress into an alt-chord.
+      // start of a sequence, which should flush quickly. An open bracketed
+      // paste (`ESC [ 200 ~ ...`) may legitimately span multiple reads and
+      // slow SSH/Mosh packets, so give it a much longer deadline.
+      const flushMs = inOverflowPaste || hasOpenBracketedPaste(pending) ? BRACKETED_PASTE_FLUSH_MS : ESCAPE_FLUSH_MS;
       const raced = await Promise.race([
         pendingRead,
-        waitForInputInterval(ESCAPE_FLUSH_MS, options.signal).then(() => FLUSH_PENDING),
+        waitForInputInterval(flushMs, options.signal).then(() => FLUSH_PENDING),
       ]);
       if (typeof raced === "symbol") {
         if (options.signal?.aborted) return;
         const flushed = pending;
         pending = new Uint8Array(0);
-        for (const event of decodeBuffer(flushed, true)) emitEvent(event);
+        if (inOverflowPaste) {
+          if (flushed.length > 0) emitEvent({ key: "paste", text: textDecoder.decode(flushed), buffer: flushed });
+          inOverflowPaste = false;
+        } else {
+          flushPending(flushed);
+        }
         continue;
       }
       size = raced;
@@ -106,7 +122,14 @@ export async function emitInputEvents(
       size = await pendingRead;
     }
     pendingRead = null;
-    if (size == null || options.signal?.aborted) return;
+    if (size == null || options.signal?.aborted) {
+      if (inOverflowPaste && pending.length > 0) {
+        const flushed = pending;
+        pending = new Uint8Array(0);
+        emitEvent({ key: "paste", text: textDecoder.decode(flushed), buffer: flushed });
+      }
+      return;
+    }
     // A conforming blocking terminal reader normally returns data or EOF, but
     // custom adapters may transiently report zero bytes. Yield in that case so
     // the unthrottled default cannot become a hot spin.
@@ -117,10 +140,45 @@ export async function emitInputEvents(
 
     const buffer = maxbuffer.subarray(0, size);
     const combined = pending.length > 0 ? concatBuffers(pending, buffer) : buffer;
+    if (inOverflowPaste) {
+      const endIndex = indexOfBytes(combined, BRACKETED_PASTE_END, 0);
+      if (endIndex >= 0) {
+        const payload = combined.subarray(0, endIndex);
+        if (payload.length > 0) {
+          emitEvent({ key: "paste", text: textDecoder.decode(payload), buffer: new Uint8Array(payload) });
+        }
+        inOverflowPaste = false;
+        const after = combined.subarray(endIndex + BRACKETED_PASTE_END.length);
+        const { complete, remainder } = splitInputBuffer(after);
+        pending = new Uint8Array(remainder);
+        for (const event of decodeBuffer(complete)) emitEvent(event);
+      } else {
+        // Keep trailing bytes matching a prefix of `ESC [ 201 ~` in case the end marker splits across reads.
+        const keep = Math.min(combined.length, BRACKETED_PASTE_END.length - 1);
+        const emitLen = combined.length - keep;
+        if (emitLen > 0) {
+          const payload = combined.subarray(0, emitLen);
+          emitEvent({ key: "paste", text: textDecoder.decode(payload), buffer: new Uint8Array(payload) });
+        }
+        pending = new Uint8Array(combined.subarray(emitLen));
+      }
+      if (interval > 0) await waitForInputInterval(interval, options.signal);
+      continue;
+    }
+
     const { complete, remainder } = splitInputBuffer(combined);
     pending = new Uint8Array(remainder);
 
     for (const event of decodeBuffer(complete)) emitEvent(event);
+
+    // Bound open bracketed-paste buffering so a missing terminator cannot hang
+    // stdin or exhaust memory; stay in paste mode until `ESC [ 201 ~` or EOF.
+    if (pending.length >= MAX_PENDING_PASTE_BYTES && hasOpenBracketedPaste(pending)) {
+      const flushed = pending;
+      pending = new Uint8Array(0);
+      inOverflowPaste = true;
+      flushPending(flushed);
+    }
 
     if (interval > 0) await waitForInputInterval(interval, options.signal);
   }
@@ -129,6 +187,16 @@ export async function emitInputEvents(
 const FLUSH_PENDING = Symbol("flushPending");
 /** How long a lone ESC may wait for sequence continuation bytes. */
 const ESCAPE_FLUSH_MS = 40;
+/** How long an open bracketed paste may wait for its closing `ESC [ 201 ~`. */
+const BRACKETED_PASTE_FLUSH_MS = 5_000;
+/** Maximum bytes buffered while waiting for a closing bracketed-paste marker. */
+const MAX_PENDING_PASTE_BYTES = 512 * 1024;
+
+/** True when an unparsed tail begins with `ESC [ 200 ~` and lacks its closing `ESC [ 201 ~`. */
+export function hasOpenBracketedPaste(buffer: Uint8Array): boolean {
+  return startsWithBytes(buffer, BRACKETED_PASTE_START, 0) &&
+    indexOfBytes(buffer, BRACKETED_PASTE_END, BRACKETED_PASTE_START.length) < 0;
+}
 
 const textDecoder = new TextDecoder();
 const lowerCaseAlphabet = "abcdefghijklmnopqrstuvwxyz";

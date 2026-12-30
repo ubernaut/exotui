@@ -22,6 +22,7 @@ import {
   normalizeExomuxGlobalSettings,
 } from "./model.ts";
 import { type ExomuxShaderConfig, normalizeExomuxShaderConfig } from "./ghostty.ts";
+import { type ExomuxCustomAgentProvider, normalizeCustomAgentProviders } from "./agent_providers.ts";
 
 /** Current on-disk config schema. */
 export const EXOMUX_CONFIG_SCHEMA_VERSION = 1 as const;
@@ -37,6 +38,8 @@ export interface ExomuxConfig {
   readonly butterchurnFavorites: readonly string[];
   /** GLSL interface shaders (applied only inside Ghostty). */
   readonly shaders: ExomuxShaderConfig;
+  /** Optional custom agent CLI resume rules for session persistence. */
+  readonly customAgentProviders?: readonly ExomuxCustomAgentProvider[];
 }
 
 /** Safe factory defaults, also the target of `--reset-config`. */
@@ -47,6 +50,7 @@ export function defaultExomuxConfig(): ExomuxConfig {
 /** Strictly normalizes any parsed value into a valid config, filling defaults. */
 export function normalizeExomuxConfig(value: unknown): ExomuxConfig {
   const record = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const customAgentProviders = normalizeCustomAgentProviders(record.customAgentProviders);
   return Object.freeze({
     schemaVersion: EXOMUX_CONFIG_SCHEMA_VERSION,
     themeId: exomuxTheme(record.themeId).id,
@@ -55,6 +59,7 @@ export function normalizeExomuxConfig(value: unknown): ExomuxConfig {
     backgroundSettings: normalizeExomuxBackgroundSettings(record.backgroundSettings),
     butterchurnFavorites: normalizeButterchurnFavorites(record.butterchurnFavorites),
     shaders: normalizeExomuxShaderConfig(record.shaders),
+    ...(customAgentProviders.length > 0 ? { customAgentProviders } : {}),
   });
 }
 

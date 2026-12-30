@@ -58,9 +58,25 @@ export class ExomuxTerminalSelectionRouter {
       const viewport = runtime.scrollback.inspectViewport();
       const rows = viewport.mode === "copy"
         ? runtime.screen.cellRowsRange(viewport.offset, viewport.viewportRows)
-        : runtime.screen.cellRows();
+        : runtime.syncOutput.snapshot?.cells ?? runtime.screen.cellRows();
+      const width = window.clientRect.width;
+      const cropped = rows.slice(0, window.clientRect.height).map((cells) => {
+        if (cells.length <= width) return cells;
+        const slice = cells.slice(0, width);
+        const last = slice.length - 1;
+        if (last >= 0) {
+          const lastCell = slice[last]!;
+          if (cells[width]?.continuation) {
+            slice[last] = { char: " " };
+          } else if (lastCell.softWrapped) {
+            const { softWrapped: _sw, ...rest } = lastCell;
+            slice[last] = rest;
+          }
+        }
+        return slice;
+      });
       runtime.selection.begin(
-        rows.slice(0, window.clientRect.height).map((cells) => cells.slice(0, window.clientRect.width)),
+        cropped,
         local,
         count === 3 ? "line" : count === 2 ? "word" : "cell",
       );

@@ -850,6 +850,8 @@ export function createBunHost(): RuntimeHost {
     chmod: (value, mode) => asyncCall(() => fsp.chmod(value, mode)),
     stat: (value) => asyncCall(async () => info(await fsp.stat(value))),
     statSync: (value) => sync(() => info(fs.statSync(value))),
+    readLink: (value) => asyncCall(() => fsp.readlink(value)),
+    readLinkSync: (value) => sync(() => fs.readlinkSync(value)),
     lstat: (value) => asyncCall(async () => info(await fsp.lstat(value))),
     lstatSync: (value) => sync(() => info(fs.lstatSync(value))),
     async *readDir(value) {

@@ -6676,3 +6676,166 @@ Deno.test("Exomux anchors copy-mode backscroll during streaming output and keeps
     await controller.dispose();
   }
 });
+
+Deno.test("Exomux copy-paste: right-click Copy preserves selection, OSC 52 retries short/WouldBlock writes, internal fallback, Alt-right-click, bracketed paste, Ctrl-Shift-V, modal paste, and sync-output selection", async () => {
+  const initial = session("copy-paste-fixes", "copy paste shell", 0);
+  const client = new FakeExomuxClient([initial]);
+  let osClipboard: string | undefined = undefined;
+  const controller = await createExomuxController({
+    client,
+    initialSessions: [initial],
+    readClipboard: () => Promise.resolve(osClipboard),
+  });
+  const mount: ExomuxAppMountRef = {};
+  const { tuiOptions: _tuiOptions, ...options } = createExomuxTerminalOptions(controller, mount);
+  const harness = await createTestTerminalApp({ ...options, size: { columns: 80, rows: 24 } });
+  try {
+    const mounted = mount.current!;
+    await mounted.whenIdle();
+    controller.windowHost.execute({ kind: "close", id: EXOMUX_SESSIONS_WINDOW_ID }, mounted.bodyRect.peek());
+    controller.windowHost.execute({ kind: "maximize", id: exomuxWindowId(initial.id) }, mounted.bodyRect.peek());
+    await harness.pilot.settle();
+    const runtime = controller.runtime(initial.id)!;
+    const rect = mounted.windowProjection.peek().windows.find((w) => w.id === exomuxWindowId(initial.id))!.clientRect;
+    const x = rect.column;
+    const y = rect.row;
+
+    // 1. Legacy app.mouse right-click Copy preserves selection across hover/release and copies instead of pasting.
+    runtime.screen.write("\x1b[2J\x1b[Halpha bravo charlie");
+    await harness.app.mouse.dispatch(createTestMousePress({ x: x + 6, y }));
+    await harness.app.mouse.dispatch(createTestMousePress({ x: x + 10, y, drag: true, button: 0 }));
+    await harness.app.mouse.dispatch(createTestMousePress({ x: x + 10, y, release: true, button: undefined }));
+    assertEquals(runtime.selection.selectedText(), "bravo");
+    const nonceBeforeMenu = controller.clipboardCopy.peek()?.nonce ?? 0;
+
+    // Right-click opens context menu over the selection.
+    await harness.app.mouse.dispatch(createTestMousePress({ x: x + 8, y, button: 2 }));
+    await harness.app.mouse.dispatch(createTestMousePress({ x: x + 8, y, release: true, button: undefined }));
+    await mounted.whenIdle();
+    assertEquals(controller.terminalMenuSessionId.peek(), initial.id);
+    assertEquals(runtime.selection.selectedText(), "bravo");
+    const items = exomuxStartMenuItems(controller);
+    assertEquals(items.map((item) => item.id), ["terminal-copy", "terminal-cut", "terminal-paste"]);
+    const copyRect = exomuxStartMenuLayout(harness.app.tui.rectangle.peek(), { column: x + 8, row: y }, items)
+      .items[0]!.rect;
+    // Hover over Copy before clicking (previously modalTrackPointer cleared selection here!).
+    await harness.app.mouse.dispatch(
+      createTestMousePress({ x: copyRect.column, y: copyRect.row, drag: true, button: undefined }),
+    );
+    assertEquals(runtime.selection.selectedText(), "bravo");
+    await harness.app.mouse.dispatch(createTestMousePress({ x: copyRect.column, y: copyRect.row, button: 0 }));
+    await mounted.whenIdle();
+    assertEquals(controller.clipboardCopy.peek()?.nonce, nonceBeforeMenu + 1);
+    assertEquals(controller.clipboardCopy.peek()?.text, "bravo");
+    assertEquals(client.inputs, []);
+
+    // 2. Internal Exomux copy register fallback when OS clipboard returns undefined.
+    runtime.selection.clear();
+    await harness.app.mouse.dispatch(createTestMousePress({ x: x + 8, y, button: 2 }));
+    await mounted.whenIdle();
+    const pasteItems = exomuxStartMenuItems(controller);
+    const pasteRect = exomuxStartMenuLayout(harness.app.tui.rectangle.peek(), { column: x + 8, row: y }, pasteItems)
+      .items[0]!.rect;
+    await harness.app.mouse.dispatch(createTestMousePress({ x: pasteRect.column, y: pasteRect.row, button: 0 }));
+    await mounted.whenIdle();
+    assertEquals(client.inputs.at(-1), { sessionId: initial.id, data: "bravo" });
+
+    // 3. Ctrl+Shift+V pastes from OS clipboard (honoring DECSET 2004).
+    client.inputs.length = 0;
+    osClipboard = "from-os";
+    runtime.screen.write("\x1b[?2004h");
+    harness.app.tui.emit(
+      "keyPress",
+      createTestKeyPress("v", { ctrl: true, shift: true, buffer: new Uint8Array() }),
+    );
+    await mounted.whenIdle();
+    assertEquals(client.inputs, [{ sessionId: initial.id, data: "\x1b[200~from-os\x1b[201~" }]);
+
+    // 4. Outer bracketed paste in event.buffer is unwrapped for non-2004 children and re-framed for 2004 children.
+    client.inputs.length = 0;
+    const enc = new TextEncoder();
+    runtime.screen.write("\x1b[?2004l");
+    harness.app.tui.emit("paste", {
+      key: "paste",
+      text: "clean",
+      buffer: enc.encode("\x1b[200~clean\x1b[201~"),
+    });
+    await mounted.whenIdle();
+    assertEquals(client.inputs, [{ sessionId: initial.id, data: "clean" }]);
+
+    client.inputs.length = 0;
+    runtime.screen.write("\x1b[?2004h");
+    harness.app.tui.emit("paste", {
+      key: "paste",
+      text: "a\x1b[201~b",
+      buffer: enc.encode("\x1b[200~a\x1b[201~b\x1b[201~"),
+    });
+    await mounted.whenIdle();
+    assertEquals(client.inputs, [{ sessionId: initial.id, data: "\x1b[200~ab\x1b[201~" }]);
+
+    // 5. Alt+Right-click opens context menu even inside a mouse-reporting app.
+    runtime.screen.write("\x1b[?1002;1006h");
+    await harness.app.mouse.dispatch(createTestMousePress({ x: x + 2, y, button: 2, meta: true }));
+    await mounted.whenIdle();
+    assertEquals(controller.terminalMenuSessionId.peek(), initial.id);
+    controller.closeStartMenu();
+
+    // 6. Selection during active DECSET 2026 sync output snapshots the held stable frame, not cleared buffer.
+    runtime.screen.write("\x1b[?1002l\x1b[?2026l\x1b[2J\x1b[HHELD-FRAME");
+    const heldRows = runtime.screen.cellRows();
+    runtime.screen.write("\x1b[?2026h\x1b[2J");
+    runtime.syncOutput.holdFrame(heldRows, runtime.screen.inspect());
+    await mounted.handlePointer(mousePointer("down", x, y, 6000));
+    await mounted.handlePointer(mousePointer("move", x + 9, y, 6001));
+    await mounted.handlePointer(mousePointer("up", x + 9, y, 6002));
+    assertEquals(controller.clipboardCopy.peek()?.text, "HELD-FRAME");
+
+    // 7. Large OSC 52 write handles short writes and WouldBlock retries without truncating.
+    const stdout = mounted.app.tui.canvas.stdout as { writeSync?: (bytes: Uint8Array) => number };
+    const origWrite = stdout.writeSync?.bind(stdout);
+    const chunks: Uint8Array[] = [];
+    let threwWouldBlock = false;
+    stdout.writeSync = (bytes: Uint8Array) => {
+      if (!threwWouldBlock) {
+        threwWouldBlock = true;
+        const err = new Error("would block");
+        err.name = "WouldBlock";
+        throw err;
+      }
+      const take = Math.min(64, bytes.byteLength);
+      chunks.push(bytes.slice(0, take));
+      return take;
+    };
+    try {
+      const payloadText = "S".repeat(1_000);
+      controller.copyTerminalText(payloadText);
+      const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+      const combined = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        combined.set(c, offset);
+        offset += c.byteLength;
+      }
+      const emitted = new TextDecoder().decode(combined);
+      assertStringIncludes(emitted, "\x1b]52;c;");
+      assertStringIncludes(emitted, "\x1b\\");
+      const b64 = emitted.slice(emitted.indexOf("52;c;") + 5, emitted.indexOf("\x1b\\"));
+      assertEquals(atob(b64), payloadText);
+    } finally {
+      stdout.writeSync = origWrite;
+    }
+
+    // 8. Pasting into modal text input (session rename draft) inserts sanitized text instead of dropping.
+    controller.sessionNameDraft.value = "old";
+    harness.app.tui.emit("paste", {
+      key: "paste",
+      text: "-name\n!@#",
+      buffer: enc.encode("-name\n!@#"),
+    });
+    assertEquals(controller.sessionNameDraft.peek(), "old-name");
+    controller.sessionNameDraft.value = undefined;
+  } finally {
+    harness.destroy();
+    await controller.dispose();
+  }
+});
