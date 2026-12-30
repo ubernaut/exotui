@@ -39,3 +39,14 @@ bumps:
 - Tag: `v0.12.0` (triggers GitHub release, 4-OS Exomux binary builds, and `@ubernaut/exomux@0.8.0` npm publication;
   pushing `main` triggers JSR publication of both `@ubernaut/exotui@0.12.0` and `@ubernaut/exomux@0.8.0`).
 - Local install: `./install-exomux.sh` compiles and installs `~/.local/bin/exomux`.
+
+### Gate result
+
+- `env -u NO_COLOR deno task health` exited `0` on `eb1c4575` (54/54 gates: root `4,216 passed / 42 steps / 8 ignored`,
+  exomux `620 passed`, web `68 passed`, workers `54 passed`, 0 failures).
+- `deno task release-check -- --clean` exited `0` (`@ubernaut/exotui@0.12.0`, clean tree).
+- `cd packages/exomux && deno publish --dry-run` exited `0` (`@ubernaut/exomux@0.8.0`, clean tree).
+- `npm test --prefix packages/exomux-npm` exited `0` (`14/14 passed`).
+- Bidirectional daemon/client version-skew test (`7f6cb970` <-> `3843f4ce`) passed both directions, including
+  `terminals.json` written on shutdown when the old client shut down the new daemon.
+- `packages/exomux/deno.lock` links entries updated from `0.11.0` to `0.12.0` and committed prior to the clean run.
