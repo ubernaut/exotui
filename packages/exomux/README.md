@@ -190,9 +190,14 @@ layout carry across the upgrade unrenamed; named sessions live under `sessions/<
 
 Exomux persists live daemon terminal metadata atomically (`0600`) to `terminals.json` (with a `.bak` copy) periodically,
 on debounced lifecycle changes, and during shutdown before terminating PTYs (handling `SIGTERM`, `SIGINT`, RPC shutdown,
-and Quit → Terminate). Both **Persist sessions** (`persistSessions`) and **Auto-resume agents** (`autoResumeAgents`)
-default to **on** in Settings. Use `--fresh` / `--no-restore` to skip restoring on launch, `--memory` to disable
-persistence for a session, or `--delete-session <name>` to remove a saved session.
+and Quit → Terminate). On OS signal shutdowns (such as a systemd reboot sending `SIGTERM` to the daemon and its child
+shells/agents simultaneously), Exomux preserves cached agent/SSH metadata for live panes whose child exited first, keeps
+panes that exited within a 5-second grace window, and never overwrites a non-empty `terminals.json` with an empty list.
+Upgrading the binary does not restart already-running daemons; when attaching to a daemon missing `sessionPersistence`
+or running `install-exomux.sh`, Exomux warns you to restart it before the next reboot. Both **Persist sessions**
+(`persistSessions`) and **Auto-resume agents** (`autoResumeAgents`) default to **on** in Settings. Use `--fresh` /
+`--no-restore` to skip restoring on launch, `--memory` to disable persistence for a session, or
+`--delete-session <name>` to remove a saved session.
 
 Stopped named sessions with non-empty `terminals.json` stay listed as `saved` in `--list-sessions` and the Sessions
 panel and can be resurrected with `-a <name>` or by selecting them in the panel. On cold-start restore, Exomux spawns
