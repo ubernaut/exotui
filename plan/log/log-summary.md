@@ -3,6 +3,17 @@
 The narrative history. Read this to see where things stand; the branch logs under `detail/` have the decisions, dead
 ends, and repro details behind it. Newest first.
 
+## January 1 Fix Exomux reboot SIGTERM snapshot race and stale-daemon persistence warnings
+
+`bug/exomux-persistence-reboot-hardening`: hardened Exomux `0.8.0` session persistence after diagnosing that the Dec 30
+install left a pre-`0.8.0` daemon (`48434`) running until reboot and exposed two gaps: (1) on OS signal shutdowns
+(`fromSignal: true` from `SIGINT`/`SIGTERM`), `ExomuxHostController` now preserves cached `agent`/`sshCommand` metadata
+and non-generic titles when children exit first, retains sessions exited within a 5-second grace window, and never
+overwrites a non-empty `terminals.json` with an empty list (while RPC shutdowns still trust live capture); (2)
+`describeExomuxStaleDaemonWarning` in `main.ts` warns when attaching to a daemon missing `sessionPersistence` (or
+earlier capability flags), and `install-exomux.sh` reports live daemons staying on the previous binary without killing
+them. See `log/detail/bug--exomux-persistence-reboot-hardening.md`.
+
 ## December 30 release 0.12.0 / exomux 0.8.0
 
 `feature/release-0.12.0`: exotui `0.12.0` and exomux `0.8.0` (`v0.12.0`), shipping

@@ -19,10 +19,17 @@ import {
   probeExomuxSessions,
   resolveExomuxSessionPaths,
 } from "../sessions.ts";
-import { parseExomuxShowcaseArgs } from "../main.ts";
+import { describeExomuxStaleDaemonWarning, parseExomuxShowcaseArgs } from "../main.ts";
 import { decodeExomuxServerMessage, encodeExomuxMessage } from "../protocol.ts";
 import { FakeExomuxClient } from "./fakes.ts";
-import { createBunPtyTerminalBackend, createProcessTerminalBackend } from "@ubernaut/exotui/terminal";
+import {
+  createBunPtyTerminalBackend,
+  createProcessTerminalBackend,
+  type ProcessSessionInspection,
+  type TerminalBackend,
+  type TerminalBackendSpawnOptions,
+  type TerminalSessionHandle,
+} from "@ubernaut/exotui/terminal";
 import { runtimeHost } from "@ubernaut/exotui/runtime";
 
 Deno.test("Exomux launcher parses --fresh, --no-restore, and --delete-session", () => {
@@ -526,4 +533,431 @@ Deno.test({
       await Deno.remove(dir, { recursive: true }).catch(() => undefined);
     }
   },
+});
+
+function createControllableBackend(): {
+  backend: TerminalBackend;
+  markExited(index?: number): void;
+} {
+  const inner = createProcessTerminalBackend();
+  const entries: Array<{
+    running: boolean;
+    real: TerminalSessionHandle;
+    resolveClosed: (inspection: ProcessSessionInspection) => void;
+  }> = [];
+  return {
+    backend: {
+      id: "controllable-test",
+      label: "Controllable test backend",
+      pty: false,
+      spawn(options: TerminalBackendSpawnOptions): TerminalSessionHandle {
+        const real = inner.spawn(options);
+        let resolveClosed!: (inspection: ProcessSessionInspection) => void;
+        const closed = new Promise<ProcessSessionInspection>((resolve) => {
+          resolveClosed = resolve;
+        });
+        const entry = { running: true, real, resolveClosed };
+        entries.push(entry);
+        return {
+          id: real.id,
+          backendId: real.backendId,
+          command: real.command,
+          output: real.output,
+          closed,
+          write: (data) => real.write(data),
+          resize: (cols, rows) => real.resize(cols, rows),
+          kill: async (signal) => {
+            entry.running = false;
+            return await real.kill(signal);
+          },
+          inspect: () => {
+            const base = real.inspect();
+            return entry.running ? base : { ...base, running: false, status: "exited" };
+          },
+          dispose: async () => {
+            entry.running = false;
+            await real.dispose();
+          },
+        };
+      },
+    },
+    markExited(index = 0): void {
+      const entry = entries[index]!;
+      entry.running = false;
+      entry.resolveClosed({
+        command: entry.real.command,
+        commandLine: entry.real.command.command,
+        status: "exited",
+        running: false,
+        output: entry.real.output.inspect(),
+      });
+    },
+  };
+}
+
+Deno.test("Exomux signal shutdown preserves cached agent and title across SIGTERM agent exit", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "exomux-signal-agent-race-" });
+  const terminalsPath = `${dir}/terminals.json`;
+  const authToken = createExomuxAuthToken();
+  let agentAlive = true;
+  const host = new ExomuxHostController({
+    authToken,
+    backend: createProcessTerminalBackend(),
+    persistence: {
+      snapshotPath: () => terminalsPath,
+      intervalMs: 60_000,
+      lifecycleDebounceMs: 60_000,
+      captureSession: (inspectable) =>
+        Promise.resolve(
+          agentAlive
+            ? {
+              sessionId: inspectable.sessionId,
+              title: "agy",
+              command: inspectable.command,
+              args: inspectable.args,
+              cwd: dir,
+              columns: inspectable.columns,
+              rows: inspectable.rows,
+              createdAt: inspectable.createdAt,
+              updatedAt: inspectable.updatedAt,
+              running: true,
+              agent: {
+                provider: "agy",
+                binary: "agy",
+                sessionId: "dddd4444-4444-4444-8444-444444444444",
+                cwd: dir,
+                resumeArgs: ["--conversation", "dddd4444-4444-4444-8444-444444444444"],
+                detectionSource: "fd",
+              },
+            }
+            : {
+              sessionId: inspectable.sessionId,
+              title: "bash",
+              command: inspectable.command,
+              args: inspectable.args,
+              cwd: dir,
+              columns: inspectable.columns,
+              rows: inspectable.rows,
+              createdAt: inspectable.createdAt,
+              updatedAt: inspectable.updatedAt,
+              running: true,
+            },
+        ),
+    },
+  });
+  const conn = host.connect({ send: () => {}, close: () => {} });
+  try {
+    await conn.receive(encodeExomuxMessage({ version: 1, type: "auth", token: authToken }));
+    await conn.receive(encodeExomuxMessage({
+      version: 1,
+      type: "spawn",
+      requestId: 1,
+      command: "/bin/sh",
+      args: ["-c", "sleep 30"],
+      cwd: dir,
+      columns: 90,
+      rows: 28,
+    }));
+    await host.persistNow("periodic");
+    agentAlive = false;
+
+    await host.shutdown({ fromSignal: true });
+
+    const snapshot = await readExomuxTerminalsSnapshot(terminalsPath);
+    assert(snapshot);
+    assertEquals(snapshot.reason, "shutdown");
+    assertEquals(snapshot.terminals.length, 1);
+    assertEquals(snapshot.terminals[0]!.title, "agy");
+    assertEquals(snapshot.terminals[0]!.agent?.provider, "agy");
+    assertEquals(snapshot.terminals[0]!.agent?.sessionId, "dddd4444-4444-4444-8444-444444444444");
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => undefined);
+  }
+});
+
+Deno.test("Exomux signal shutdown preserves recently-exited sessions and skips stale exited ones", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "exomux-signal-grace-" });
+  try {
+    // Case A: recently exited (within 5s grace window) stays in snapshot with cached agent.
+    const recentPath = `${dir}/recent.json`;
+    let recentNow = 10_000;
+    const recentBackend = createControllableBackend();
+    const recentToken = createExomuxAuthToken();
+    const recentHost = new ExomuxHostController({
+      authToken: recentToken,
+      backend: recentBackend.backend,
+      now: () => recentNow,
+      persistence: {
+        snapshotPath: () => recentPath,
+        intervalMs: 60_000,
+        lifecycleDebounceMs: 60_000,
+        captureSession: (inspectable) =>
+          Promise.resolve({
+            sessionId: inspectable.sessionId,
+            title: "codex",
+            command: inspectable.command,
+            args: inspectable.args,
+            cwd: dir,
+            columns: inspectable.columns,
+            rows: inspectable.rows,
+            createdAt: inspectable.createdAt,
+            updatedAt: inspectable.updatedAt,
+            running: true,
+            agent: {
+              provider: "codex",
+              binary: "codex",
+              sessionId: "eeee5555-5555-4555-8555-555555555555",
+              cwd: dir,
+              resumeArgs: ["resume", "eeee5555-5555-4555-8555-555555555555"],
+              detectionSource: "fd",
+            },
+          }),
+      },
+    });
+    const recentConn = recentHost.connect({ send: () => {}, close: () => {} });
+    await recentConn.receive(encodeExomuxMessage({ version: 1, type: "auth", token: recentToken }));
+    await recentConn.receive(encodeExomuxMessage({
+      version: 1,
+      type: "spawn",
+      requestId: 1,
+      command: "/bin/sh",
+      args: ["-c", "sleep 30"],
+      cwd: dir,
+    }));
+    await recentHost.persistNow("periodic");
+    recentBackend.markExited(0);
+    await Promise.resolve();
+    await Promise.resolve();
+    recentNow += 500;
+    await recentHost.shutdown({ fromSignal: true });
+
+    const recentSnapshot = await readExomuxTerminalsSnapshot(recentPath);
+    assert(recentSnapshot);
+    assertEquals(recentSnapshot.terminals.length, 1);
+    assertEquals(recentSnapshot.terminals[0]!.agent?.provider, "codex");
+
+    // Case B: stale exited (> 5s grace window) is skipped while another live session is captured.
+    const stalePath = `${dir}/stale.json`;
+    let staleNow = 20_000;
+    const staleBackend = createControllableBackend();
+    const staleToken = createExomuxAuthToken();
+    const staleHost = new ExomuxHostController({
+      authToken: staleToken,
+      backend: staleBackend.backend,
+      now: () => staleNow,
+      persistence: {
+        snapshotPath: () => stalePath,
+        intervalMs: 60_000,
+        lifecycleDebounceMs: 60_000,
+        captureSession: (inspectable) =>
+          Promise.resolve({
+            sessionId: inspectable.sessionId,
+            title: inspectable.title,
+            command: inspectable.command,
+            args: inspectable.args,
+            cwd: dir,
+            columns: inspectable.columns,
+            rows: inspectable.rows,
+            createdAt: inspectable.createdAt,
+            updatedAt: inspectable.updatedAt,
+            running: true,
+          }),
+      },
+    });
+    const staleConn = staleHost.connect({ send: () => {}, close: () => {} });
+    await staleConn.receive(encodeExomuxMessage({ version: 1, type: "auth", token: staleToken }));
+    await staleConn.receive(encodeExomuxMessage({
+      version: 1,
+      type: "spawn",
+      requestId: 1,
+      command: "/bin/sh",
+      args: ["-c", "sleep 30"],
+      cwd: dir,
+      title: "stale-pane",
+    }));
+    await staleConn.receive(encodeExomuxMessage({
+      version: 1,
+      type: "spawn",
+      requestId: 2,
+      command: "/bin/sh",
+      args: ["-c", "sleep 30"],
+      cwd: dir,
+      title: "live-pane",
+    }));
+    await staleHost.persistNow("periodic");
+    staleBackend.markExited(0);
+    await Promise.resolve();
+    await Promise.resolve();
+    staleNow += 10_000;
+    await staleHost.shutdown({ fromSignal: true });
+
+    const staleSnapshot = await readExomuxTerminalsSnapshot(stalePath);
+    assert(staleSnapshot);
+    assertEquals(staleSnapshot.terminals.map((t) => t.title), ["live-pane"]);
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => undefined);
+  }
+});
+
+Deno.test("Exomux signal shutdown never clobbers a non-empty snapshot with an empty list", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "exomux-signal-noclobber-" });
+  const terminalsPath = `${dir}/terminals.json`;
+  const authToken = createExomuxAuthToken();
+  try {
+    await writeExomuxTerminalsSnapshot(terminalsPath, {
+      schemaVersion: 1,
+      savedAt: 1_000,
+      hostId: "previous-host",
+      reason: "periodic",
+      terminals: [{
+        sessionId: "saved-1",
+        title: "important",
+        command: "/bin/bash",
+        args: [],
+        cwd: dir,
+        columns: 80,
+        rows: 24,
+        createdAt: 1,
+        updatedAt: 2,
+        running: true,
+      }],
+    });
+    const host = new ExomuxHostController({
+      authToken,
+      backend: createProcessTerminalBackend(),
+      persistence: {
+        snapshotPath: () => terminalsPath,
+        intervalMs: 60_000,
+      },
+    });
+    await host.shutdown({ fromSignal: true });
+
+    const snapshot = await readExomuxTerminalsSnapshot(terminalsPath);
+    assert(snapshot);
+    assertEquals(snapshot.reason, "periodic");
+    assertEquals(snapshot.terminals.length, 1);
+    assertEquals(snapshot.terminals[0]!.sessionId, "saved-1");
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => undefined);
+  }
+});
+
+Deno.test("Exomux RPC shutdown trusts live capture instead of stale cached agent", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "exomux-rpc-shutdown-live-" });
+  const terminalsPath = `${dir}/terminals.json`;
+  const authToken = createExomuxAuthToken();
+  let agentRunning = true;
+  const host = new ExomuxHostController({
+    authToken,
+    backend: createProcessTerminalBackend(),
+    persistence: {
+      snapshotPath: () => terminalsPath,
+      intervalMs: 60_000,
+      lifecycleDebounceMs: 60_000,
+      captureSession: (inspectable) =>
+        Promise.resolve(
+          agentRunning
+            ? {
+              sessionId: inspectable.sessionId,
+              title: "agy",
+              command: inspectable.command,
+              args: inspectable.args,
+              cwd: dir,
+              columns: inspectable.columns,
+              rows: inspectable.rows,
+              createdAt: inspectable.createdAt,
+              updatedAt: inspectable.updatedAt,
+              running: true,
+              agent: {
+                provider: "agy",
+                binary: "agy",
+                sessionId: "ffff6666-6666-4666-8666-666666666666",
+                cwd: dir,
+                resumeArgs: ["--conversation", "ffff6666-6666-4666-8666-666666666666"],
+                detectionSource: "fd",
+              },
+            }
+            : {
+              sessionId: inspectable.sessionId,
+              title: "bash",
+              command: inspectable.command,
+              args: inspectable.args,
+              cwd: dir,
+              columns: inspectable.columns,
+              rows: inspectable.rows,
+              createdAt: inspectable.createdAt,
+              updatedAt: inspectable.updatedAt,
+              running: true,
+            },
+        ),
+    },
+  });
+  const conn = host.connect({ send: () => {}, close: () => {} });
+  try {
+    await conn.receive(encodeExomuxMessage({ version: 1, type: "auth", token: authToken }));
+    await conn.receive(encodeExomuxMessage({
+      version: 1,
+      type: "spawn",
+      requestId: 1,
+      command: "/bin/sh",
+      args: ["-c", "sleep 30"],
+      cwd: dir,
+    }));
+    await host.persistNow("periodic");
+    agentRunning = false;
+
+    await host.shutdown();
+
+    const snapshot = await readExomuxTerminalsSnapshot(terminalsPath);
+    assert(snapshot);
+    assertEquals(snapshot.reason, "shutdown");
+    assertEquals(snapshot.terminals.length, 1);
+    assertEquals(snapshot.terminals[0]!.agent, undefined);
+    assertEquals(snapshot.terminals[0]!.title, "bash");
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => undefined);
+  }
+});
+
+Deno.test("describeExomuxStaleDaemonWarning reports pre-0.7, pre-0.8, and current daemons accurately", () => {
+  const base = {
+    schemaVersion: 1 as const,
+    hostId: "host-1",
+    url: "ws://127.0.0.1:40000/exomux/v1",
+    token: createExomuxAuthToken(),
+    pid: 48434,
+    startedAt: 1,
+  };
+  assertEquals(
+    describeExomuxStaleDaemonWarning({ launched: true, descriptor: base, persistSessions: true }),
+    undefined,
+  );
+  const pre07 = describeExomuxStaleDaemonWarning({ launched: false, descriptor: base, persistSessions: true });
+  assert(pre07);
+  assertStringIncludes(pre07, "daemon predates this client");
+  assertStringIncludes(pre07, "48434");
+
+  const v07 = {
+    ...base,
+    sanitizedChildEnv: true as const,
+    queryArbitration: true as const,
+    screenSnapshot: true as const,
+  };
+  const pre08 = describeExomuxStaleDaemonWarning({ launched: false, descriptor: v07, persistSessions: true });
+  assert(pre08);
+  assertStringIncludes(pre08, "session persistence");
+  assertStringIncludes(pre08, "restart it (kill 48434)");
+
+  assertEquals(
+    describeExomuxStaleDaemonWarning({ launched: false, descriptor: v07, persistSessions: false }),
+    undefined,
+  );
+  assertEquals(
+    describeExomuxStaleDaemonWarning({
+      launched: false,
+      descriptor: { ...v07, sessionPersistence: true },
+      persistSessions: true,
+    }),
+    undefined,
+  );
 });

@@ -20,6 +20,7 @@ import {
   type ExomuxPersistedTerminal,
   type ExomuxSnapshotReason,
   persistedTerminalsFingerprint,
+  readExomuxTerminalsSnapshot,
   writeExomuxTerminalsSnapshot,
 } from "./session_persistence.ts";
 import {
@@ -45,6 +46,23 @@ const OUTPUT_ENCODER = new TextEncoder();
 const WEBSOCKET_BACKPRESSURE_POLL_MS = 4;
 const WEBSOCKET_BACKPRESSURE_TIMEOUT_MS = 5_000;
 const SESSION_TITLE_REFRESH_MS = 100;
+/** Grace window for keeping recently-exited PTYs during OS signal shutdown races. */
+const SHUTDOWN_SIGNAL_RACE_GRACE_MS = 5_000;
+const GENERIC_SHELL_TITLES = new Set([
+  "sh",
+  "bash",
+  "dash",
+  "zsh",
+  "fish",
+  "ksh",
+  "ash",
+  "tcsh",
+  "csh",
+  "cmd",
+  "cmd.exe",
+  "pwsh",
+  "powershell",
+]);
 /** Matches the responsive Workbench PTY cadence instead of Sigma PTY's 100 ms default. */
 export const EXOMUX_PTY_POLLING_INTERVAL_MS = 8;
 /** How long a saturated session's ingestion waits between drain re-checks. */
@@ -174,11 +192,17 @@ export interface ExomuxHostAddress {
   url: string;
 }
 
+/** Optional shutdown context passed to host shutdown entrypoints. */
+export interface ExomuxHostShutdownOptions {
+  /** True when shutdown was initiated by an OS signal (SIGTERM/SIGINT) rather than an RPC request. */
+  readonly fromSignal?: boolean;
+}
+
 export interface ExomuxHostServer {
   controller: ExomuxHostController;
   address: Promise<ExomuxHostAddress>;
   finished: Promise<void>;
-  shutdown(): Promise<void>;
+  shutdown(options?: ExomuxHostShutdownOptions): Promise<void>;
 }
 
 interface ReplayEntry {
@@ -299,6 +323,9 @@ interface HostSession {
   terminating: boolean;
   terminated: boolean;
   termination?: Promise<void>;
+  closedAt?: number;
+  lastCaptured?: ExomuxPersistedTerminal;
+  lastCapturedAt?: number;
 }
 
 interface EncodedOutboundWork {
@@ -446,13 +473,16 @@ export class ExomuxHostController {
   }
 
   /** Explicit host shutdown is one of only two paths that kills and disposes PTYs. */
-  shutdown(): Promise<void> {
-    return this.#beginShutdown();
+  shutdown(options?: ExomuxHostShutdownOptions): Promise<void> {
+    return this.#beginShutdown(undefined, options);
   }
 
-  #beginShutdown(beforeClose?: () => void | Promise<void>): Promise<void> {
+  #beginShutdown(
+    beforeClose?: () => void | Promise<void>,
+    options?: ExomuxHostShutdownOptions,
+  ): Promise<void> {
     if (this.#shutdownPromise) return this.#shutdownPromise;
-    const operation = this.#performShutdown(beforeClose);
+    const operation = this.#performShutdown(beforeClose, options);
     this.#shutdownPromise = operation;
     void operation.catch(() => {
       if (this.#shutdownPromise === operation) this.#shutdownPromise = undefined;
@@ -973,7 +1003,9 @@ export class ExomuxHostController {
 
   #observeClosed(session: HostSession, _inspection: ProcessSessionInspection | undefined): void {
     if (this.#sessions.get(session.id) !== session || session.terminated) return;
-    session.updatedAt = this.#now();
+    const now = this.#now();
+    session.closedAt ??= now;
+    session.updatedAt = now;
     this.#broadcastState(session);
     this.#scheduleLifecyclePersist();
   }
@@ -1061,10 +1093,12 @@ export class ExomuxHostController {
     runtimeHost.unrefTimer?.(this.#persistLifecycleTimer);
   }
 
-  #enqueuePersist(reason: ExomuxSnapshotReason, force: boolean): Promise<void> {
+  #enqueuePersist(reason: ExomuxSnapshotReason, force: boolean, fromSignal = false): Promise<void> {
     const persistence = this.#persistence;
     if (!persistence) return Promise.resolve();
     const run = async (): Promise<void> => {
+      const now = this.#now();
+      const preserveSignalRace = reason === "shutdown" && fromSignal;
       const sessions = [...this.#sessions.values()]
         .filter((s) => !s.terminated && !s.terminating)
         .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
@@ -1074,8 +1108,15 @@ export class ExomuxHostController {
       const terminals: ExomuxPersistedTerminal[] = [];
       for (const session of sessions) {
         const inspection = safeHandleInspection(session.handle);
-        if (!inspection.running) continue;
         const screenInspection = session.screen.inspect();
+        if (!inspection.running) {
+          if (preserveSignalRace && isWithinSignalShutdownGrace(session, now)) {
+            terminals.push(
+              session.lastCaptured ?? synthesizeFallbackPersistedTerminal(session, screenInspection.workingDirectory),
+            );
+          }
+          continue;
+        }
         const inspectable: ExomuxInspectableSession = {
           sessionId: session.id,
           title: session.title,
@@ -1091,17 +1132,32 @@ export class ExomuxHostController {
           ...(inspection.pid !== undefined ? { leaderPid: inspection.pid } : {}),
         };
         try {
-          terminals.push(await capture(inspectable));
+          let captured = await capture(inspectable);
+          if (preserveSignalRace && session.lastCaptured) {
+            captured = mergeSignalRaceCapture(captured, session.lastCaptured);
+          } else {
+            session.lastCaptured = captured;
+            session.lastCapturedAt = now;
+          }
+          terminals.push(captured);
         } catch {
           // Best-effort per session: one unreadable process never blocks saving the rest.
+          if (preserveSignalRace && session.lastCaptured) {
+            terminals.push(session.lastCaptured);
+          }
         }
+      }
+      const snapshotPath = persistence.snapshotPath();
+      if (preserveSignalRace && terminals.length === 0) {
+        const existing = await readExomuxTerminalsSnapshot(snapshotPath).catch(() => undefined);
+        if (existing && existing.terminals.length > 0) return;
       }
       const fingerprint = persistedTerminalsFingerprint(terminals);
       if (!force && fingerprint === this.#lastPersistFingerprint) return;
       this.#lastPersistFingerprint = fingerprint;
-      await writeExomuxTerminalsSnapshot(persistence.snapshotPath(), {
+      await writeExomuxTerminalsSnapshot(snapshotPath, {
         schemaVersion: EXOMUX_PERSISTED_TERMINALS_SCHEMA_VERSION,
-        savedAt: this.#now(),
+        savedAt: now,
         hostId: this.id,
         reason,
         terminals,
@@ -1112,7 +1168,10 @@ export class ExomuxHostController {
     return next;
   }
 
-  async #performShutdown(beforeClose?: () => void | Promise<void>): Promise<void> {
+  async #performShutdown(
+    beforeClose?: () => void | Promise<void>,
+    options?: ExomuxHostShutdownOptions,
+  ): Promise<void> {
     if (!this.#running) return;
     this.#running = false;
     clearInterval(this.#persistTimer);
@@ -1122,7 +1181,7 @@ export class ExomuxHostController {
     // Capture live processes BEFORE terminating PTYs so reboot/SIGTERM/Terminate
     // saves every running terminal, cwd, and active agent session id.
     if (this.#persistence) {
-      await this.#enqueuePersist("shutdown", true);
+      await this.#enqueuePersist("shutdown", true, options?.fromSignal === true);
     }
     const sessions = [...this.#sessions.values()];
     const terminations = await Promise.allSettled(sessions.map((session) => this.#terminate(session)));
@@ -1707,8 +1766,8 @@ export function serveExomuxHost(options: ServeExomuxHostOptions): ExomuxHostServ
     controller,
     address,
     finished,
-    async shutdown() {
-      await controller.shutdown();
+    async shutdown(options?: ExomuxHostShutdownOptions): Promise<void> {
+      await controller.shutdown(options);
       abort.abort();
       await finished;
     },
@@ -1994,4 +2053,47 @@ function protocolError(error: unknown): ExomuxProtocolError {
 
 function hostError(code: string, message: string): ExomuxProtocolError {
   return new ExomuxProtocolError(code, message);
+}
+
+function isWithinSignalShutdownGrace(session: HostSession, now: number): boolean {
+  if (session.closedAt === undefined) return true;
+  return now - session.closedAt <= SHUTDOWN_SIGNAL_RACE_GRACE_MS;
+}
+
+function synthesizeFallbackPersistedTerminal(
+  session: HostSession,
+  screenCwd: string | undefined,
+): ExomuxPersistedTerminal {
+  const home = runtimeHost.env.get("HOME") ?? runtimeHost.env.get("USERPROFILE") ?? "";
+  return Object.freeze({
+    sessionId: session.id,
+    title: session.title.slice(0, 256),
+    command: session.command,
+    args: Object.freeze([...session.args]),
+    ...(session.initialCwd !== undefined ? { initialCwd: session.initialCwd } : {}),
+    cwd: screenCwd ?? session.initialCwd ?? home,
+    columns: session.columns,
+    rows: session.rows,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    running: true,
+  });
+}
+
+function mergeSignalRaceCapture(
+  captured: ExomuxPersistedTerminal,
+  previous: ExomuxPersistedTerminal,
+): ExomuxPersistedTerminal {
+  if (captured.agent || captured.sshCommand) return captured;
+  const restoredTitle = GENERIC_SHELL_TITLES.has(captured.title.toLowerCase()) &&
+      !GENERIC_SHELL_TITLES.has(previous.title.toLowerCase())
+    ? previous.title
+    : captured.title;
+  if (previous.agent) {
+    return Object.freeze({ ...captured, title: restoredTitle, agent: previous.agent });
+  }
+  if (previous.sshCommand && previous.sshCommand.length > 0) {
+    return Object.freeze({ ...captured, title: restoredTitle, sshCommand: previous.sshCommand });
+  }
+  return captured;
 }

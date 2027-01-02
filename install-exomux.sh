@@ -175,4 +175,61 @@ DENO
   fi
 }
 
+# Running Exomux daemons keep executing the binary they started with; upgrading
+# on disk never restarts them. Warn loudly if any live daemon lacks session
+# persistence, and remind users with current daemons how to pick up daemon fixes.
+warn_running_daemons() {
+  local state_root="${XDG_STATE_HOME:-$HOME/.local/state}/deno-tui/exomux"
+  [ -d "$state_root" ] || return 0
+
+  local -a descriptors=()
+  if [ -f "$state_root/host.json" ]; then
+    descriptors+=("$state_root/host.json")
+  fi
+  if [ -d "$state_root/sessions" ]; then
+    local candidate
+    for candidate in "$state_root/sessions"/*/host.json; do
+      if [ -f "$candidate" ]; then
+        descriptors+=("$candidate")
+      fi
+    done
+  fi
+  [ "${#descriptors[@]}" -gt 0 ] || return 0
+
+  local -a missing_persistence=()
+  local -a current_daemons=()
+  local desc pid session_name parent_dir
+  for desc in "${descriptors[@]}"; do
+    pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$desc" | head -n1 || true)"
+    [ -n "$pid" ] || continue
+    kill -0 "$pid" 2>/dev/null || continue
+    if [ -r "/proc/$pid/cmdline" ]; then
+      if ! tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -qx -- '--daemon'; then
+        continue
+      fi
+    fi
+    if [ "$desc" = "$state_root/host.json" ]; then
+      session_name="main"
+    else
+      parent_dir="$(dirname "$desc")"
+      session_name="$(basename "$parent_dir")"
+    fi
+    if grep -qE '"sessionPersistence"[[:space:]]*:[[:space:]]*true' "$desc" 2>/dev/null; then
+      current_daemons+=("$session_name (pid $pid)")
+    else
+      missing_persistence+=("$session_name (pid $pid)")
+    fi
+  done
+
+  if [ "${#missing_persistence[@]}" -gt 0 ]; then
+    echo "warning: running Exomux daemon(s) lack session persistence and will NOT save terminals on reboot: ${missing_persistence[*]}"
+    echo "         Restart them when ready (Quit -> Terminate, or kill <pid>) then relaunch exomux."
+  fi
+  if [ "${#current_daemons[@]}" -gt 0 ]; then
+    echo "note: running Exomux daemon(s) stay on the previous binary until restarted: ${current_daemons[*]}"
+    echo "      Quit -> Terminate and relaunch exomux when ready to pick up daemon-side fixes (saved terminals will restore)."
+  fi
+}
+
+warn_running_daemons
 setup_ghostty_shaders

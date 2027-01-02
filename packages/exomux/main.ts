@@ -531,9 +531,13 @@ async function runExomuxClientSession(
   // screen, not a mystery. The concrete case: a daemon that predates the child
   // env sanitiser hands PTY children the host terminal's identity, and an app
   // like tode then paints kitty graphics into a screen that cannot show them.
-  if (!connection.launched && connection.descriptor.sanitizedChildEnv !== true) {
-    connectionStatus += " · daemon predates this client — restart it (kill " +
-      `${connection.descriptor.pid}) to pick up fixes`;
+  const staleDaemonWarning = describeExomuxStaleDaemonWarning({
+    launched: connection.launched,
+    descriptor: connection.descriptor,
+    persistSessions,
+  });
+  if (staleDaemonWarning) {
+    connectionStatus += ` · ${staleDaemonWarning}`;
   }
   try {
     await launchInitialExomuxTerminalIfEmpty(controller, connectionStatus);
@@ -764,6 +768,27 @@ export function createExomuxConfigWriter(
   };
 }
 
+/** Describes why an already-running daemon should be restarted to match this client, or undefined if current. */
+export function describeExomuxStaleDaemonWarning(options: {
+  readonly launched: boolean;
+  readonly descriptor: ExomuxLocalHostDescriptor;
+  readonly persistSessions: boolean;
+}): string | undefined {
+  if (options.launched) return undefined;
+  const { descriptor } = options;
+  if (
+    descriptor.sanitizedChildEnv !== true ||
+    descriptor.queryArbitration !== true ||
+    descriptor.screenSnapshot !== true
+  ) {
+    return `daemon predates this client — restart it (kill ${descriptor.pid}) to pick up fixes`;
+  }
+  if (options.persistSessions && descriptor.sessionPersistence !== true) {
+    return `daemon has session persistence disabled or predates this client — restart it (kill ${descriptor.pid}) to persist across reboots`;
+  }
+  return undefined;
+}
+
 /** Launches the default floating shell only when the persistent host is empty. */
 export async function launchInitialExomuxTerminalIfEmpty(
   controller: ExomuxController,
@@ -957,7 +982,7 @@ function bindAwaitedExomuxClientShutdown(
 
 function bindExomuxDaemonSignals(server: ExomuxHostServer): () => void {
   const signals: RuntimeSignal[] = runtimeHost.build.os === "windows" ? ["SIGINT", "SIGBREAK"] : ["SIGINT", "SIGTERM"];
-  const shutdown = () => void server.shutdown();
+  const shutdown = () => void server.shutdown({ fromSignal: true });
   for (const signal of signals) runtimeHost.addSignalListener(signal, shutdown);
   return () => {
     for (const signal of signals) {
